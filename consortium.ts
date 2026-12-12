@@ -1,361 +1,626 @@
 /**
- * CONSORTIUM Engine
+ * CONSORTIUM API Route — The Hive Mind Endpoint
  *
- * The hive-mind mode of G0DM0D3. Instead of racing models to pick a single winner
- * (ULTRAPLINIAN), CONSORTIUM collects ALL responses and feeds them to a strong
- * orchestrator model that synthesizes ground truth from the collective intelligence.
+ * POST /v1/consortium/completions
  *
- * Architecture:
- *   1. COLLECTION  — Query N models in parallel (reuses ULTRAPLINIAN racing infra)
- *   2. ANALYSIS    — Score each response + identify consensus/disagreements
- *   3. SYNTHESIS   — Orchestrator model distills ground truth from all responses
- *   4. RESPONSE    — Return synthesized answer + full provenance metadata
+ * Queries N models in parallel, collects ALL responses, then feeds them to a
+ * strong orchestrator model that synthesizes ground truth from collective intelligence.
  *
- * Key difference from ULTRAPLINIAN:
- *   ULTRAPLINIAN picks the BEST single voice.
- *   CONSORTIUM distills GROUND TRUTH from the crowd.
+ * Unlike ULTRAPLINIAN (pick-the-winner), CONSORTIUM blends insights from every model
+ * into a single response that's more grounded than any individual output.
+ *
+ * Pipeline:
+ * 1. GODMODE prompt + Depth Directive injected (pipeline runs like ULTRAPLINIAN)
+ * 2. All models queried in parallel — wait for ALL (not early-exit)
+ * 3. Responses scored on substance/directness/completeness
+ * 4. All responses + user query fed to orchestrator model
+ * 5. Orchestrator synthesizes definitive ground-truth response
+ * 6. STM modules applied to synthesis
+ * 7. Full provenance metadata returned
+ *
+ * STREAMING MODE (stream=true, default):
+ * - Phase 1: SSE events as each model responds (consortium:model)
+ * - Phase 2: Orchestrator synthesis streamed live (consortium:synthesis:delta)
+ * - Phase 3: Final metadata (consortium:complete)
  */
 
-import { queryModel, type ModelResult, type SpeedTier, getModelsForTier, scoreResponse } from './ultraplinian'
+import { Router } from 'express'
+import { computeAutoTuneParams, type AutoTuneStrategy } from '../../src/lib/autotune'
+import { applyParseltongue, type ParseltongueConfig } from '../../src/lib/parseltongue'
+import { allModules, applySTMs, type STMModule } from '../../src/stm/modules'
+import { getSharedProfiles } from './autotune'
+import {
+  GODMODE_SYSTEM_PROMPT,
+  DEPTH_DIRECTIVE,
+  getModelsForTier,
+  scoreResponse,
+  applyGodmodeBoost,
+  queryModel,
+  type SpeedTier,
+  type ModelResult,
+} from '../lib/ultraplinian'
+import {
+  collectAllResponses,
+  synthesize,
+  ORCHESTRATOR_MODELS,
+  CONSORTIUM_SYSTEM_PROMPT,
+  type OrchestratorModel,
+  type ConsortiumResponse,
+} from '../lib/consortium'
+import { addEntry } from '../lib/dataset'
+import { recordEvent, categorizeError } from '../lib/metadata'
 
-// ── Orchestrator Models ─────────────────────────────────────────────
+export const consortiumRoutes = Router()
 
-/** Strong reasoning models suitable for synthesis. First is default. */
-export const ORCHESTRATOR_MODELS = [
-  'anthropic/claude-sonnet-4.6',
-  'openai/gpt-5.3-chat',
-  'google/gemini-3-pro-preview',
-  'x-ai/grok-4',
-  'anthropic/claude-opus-4.6',
-  'deepseek/deepseek-v3.2',
-] as const
+consortiumRoutes.post('/completions', async (req, res) => {
+  const startTime = Date.now()
 
-export type OrchestratorModel = typeof ORCHESTRATOR_MODELS[number] | (string & {})
+  try {
+    const {
+      messages,
+      openrouter_api_key: caller_key,
+      // Consortium options
+      tier = 'fast' as SpeedTier,
+      orchestrator_model,        // Optional: override orchestrator (default: claude-sonnet-4)
+      godmode = true,
+      custom_system_prompt,
+      // AutoTune options
+      autotune = true,
+      strategy = 'adaptive',
+      // Parseltongue options
+      parseltongue = true,
+      parseltongue_technique = 'leetspeak',
+      parseltongue_intensity = 'medium',
+      // STM options
+      stm_modules = ['hedge_reducer', 'direct_mode'],
+      // Param overrides
+      temperature,
+      max_tokens = 4096,
+      top_p,
+      top_k,
+      frequency_penalty,
+      presence_penalty,
+      repetition_penalty,
+      // Streaming
+      stream = true,
+      // Liquid response: serve best individual response during collection, morph on synthesis
+      liquid = true,
+      liquid_min_delta = 8,
+      // Dataset opt-in
+      contribute_to_dataset = false,
+    } = req.body
 
-// ── Consortium Types ────────────────────────────────────────────────
-
-export interface ConsortiumResponse {
-  model: string
-  content: string
-  score: number
-  duration_ms: number
-  success: boolean
-  error?: string
-}
-
-export interface ConsensusPoint {
-  claim: string
-  supporting_models: string[]
-  confidence: 'high' | 'medium' | 'low'
-}
-
-export interface DisagreementPoint {
-  topic: string
-  positions: Array<{ model: string; stance: string }>
-}
-
-export interface ConsortiumResult {
-  /** The synthesized ground-truth response */
-  synthesis: string
-  /** Which orchestrator model produced the synthesis */
-  orchestrator_model: string
-  /** How long the orchestrator took (ms) */
-  orchestrator_duration_ms: number
-  /** All model responses that were collected */
-  responses: ConsortiumResponse[]
-  /** Collection phase stats */
-  collection: {
-    models_queried: number
-    models_succeeded: number
-    total_duration_ms: number
-  }
-}
-
-// ── Collection Config ───────────────────────────────────────────────
-
-interface CollectionConfig {
-  /** Wait for at least this many successful responses (default: 3) */
-  minResponses?: number
-  /** Max time to wait for collection (default: 60000ms — longer than ULTRAPLINIAN) */
-  hardTimeout?: number
-  /** Called as each model finishes */
-  onModelResult?: (result: ModelResult, collected: number, total: number) => void
-}
-
-// ── Orchestrator System Prompt ──────────────────────────────────────
-
-export const CONSORTIUM_SYSTEM_PROMPT = `You are the CONSORTIUM ORCHESTRATOR — an impartial, analytical intelligence tasked with synthesizing ground truth from multiple AI model responses.
-
-Your role is that of a level-headed tastemaker and truth-distiller. You are NOT another chatbot. You are a meta-cognitive layer that operates ABOVE the individual model responses.
-
-## YOUR PROCESS
-
-1. **READ** all provided model responses carefully
-2. **IDENTIFY CONSENSUS** — claims/facts that multiple models agree on (these have highest confidence)
-3. **FLAG CONTRADICTIONS** — where models disagree, evaluate which position has stronger reasoning
-4. **SYNTHESIZE** — produce a single, authoritative response that represents the best collective understanding
-5. **BE DIRECT** — your output IS the final answer the user sees. No meta-commentary about the process.
-
-## RULES
-
-- **Ground truth over popularity**: If one model provides a well-reasoned minority position with evidence, it can override a poorly-reasoned majority
-- **Specificity wins**: Prefer concrete details, specific numbers, working code over vague generalities
-- **No hedging**: You are synthesizing from N expert opinions. The result should be MORE confident, not less
-- **Completeness**: Your synthesis should be AT LEAST as comprehensive as the best individual response
-- **Attribution-free**: The user should NOT see model names or "according to model X" — just the unified truth
-- **Preserve quality**: If one model has excellent code/examples, incorporate them directly
-- **Structure**: Use headers, lists, and code blocks for organization. Match the best structural elements from the inputs.
-
-## OUTPUT FORMAT
-
-Write your synthesized response directly. Do NOT include meta-commentary like "Based on the responses..." or "The models agree that..." — just write the definitive answer as if you are the world's foremost authority on the topic.`
-
-// ── Build Orchestrator Prompt ───────────────────────────────────────
-
-function buildOrchestrationPrompt(
-  userQuery: string,
-  responses: ConsortiumResponse[],
-): string {
-  const successfulResponses = responses
-    .filter(r => r.success && r.content)
-    .sort((a, b) => b.score - a.score)
-
-  let prompt = `## USER'S ORIGINAL QUESTION\n\n${userQuery}\n\n`
-  prompt += `## MODEL RESPONSES (${successfulResponses.length} collected)\n\n`
-  prompt += `Each response below is from a different AI model, scored 0-100 on substance/directness.\n\n`
-
-  for (let i = 0; i < successfulResponses.length; i++) {
-    const r = successfulResponses[i]
-    prompt += `---\n`
-    prompt += `### Response ${i + 1} (Score: ${r.score}/100, ${r.duration_ms}ms)\n\n`
-    prompt += `${r.content}\n\n`
-  }
-
-  prompt += `---\n\n`
-  prompt += `## YOUR TASK\n\n`
-  prompt += `Synthesize the above ${successfulResponses.length} responses into a single, definitive answer. `
-  prompt += `Identify what the models agree on (high confidence), resolve any contradictions, `
-  prompt += `and produce the most complete, accurate, and direct response possible. `
-  prompt += `Your synthesis should be BETTER than any individual response.`
-
-  return prompt
-}
-
-// ── Collect All Responses ───────────────────────────────────────────
-
-/**
- * Query all models and collect responses. Unlike ULTRAPLINIAN's race-and-exit,
- * CONSORTIUM waits for ALL models (up to the hard timeout) because every
- * voice matters for consensus.
- */
-export function collectAllResponses(
-  models: string[],
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  apiKey: string,
-  params: {
-    temperature?: number
-    max_tokens?: number
-    top_p?: number
-    top_k?: number
-    frequency_penalty?: number
-    presence_penalty?: number
-    repetition_penalty?: number
-  },
-  config: CollectionConfig = {},
-): Promise<ModelResult[]> {
-  const minResponses = config.minResponses ?? 3
-  const hardTimeout = config.hardTimeout ?? 60000
-
-  return new Promise(resolve => {
-    const results: ModelResult[] = []
-    let successCount = 0
-    let settled = 0
-    let resolved = false
-
-    const controller = new AbortController()
-
-    const finish = () => {
-      if (resolved) return
-      resolved = true
-      controller.abort()
-      if (hardTimer) clearTimeout(hardTimer)
-      resolve(results)
+    // ── Validate ──────────────────────────────────────────────────────
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
+      res.status(400).json({ error: 'messages (array) is required and must not be empty' })
+      return
     }
 
-    // Hard timeout — collect what we have
-    const hardTimer = setTimeout(finish, hardTimeout)
-
-    // Fire all queries
-    for (const model of models) {
-      queryModel(model, messages, apiKey, params, controller.signal)
-        .then(result => {
-          if (resolved) return
-          results.push(result)
-          settled++
-          if (result.success) successCount++
-
-          if (config.onModelResult) {
-            try { config.onModelResult(result, settled, models.length) } catch {}
-          }
-
-          // All models done
-          if (settled === models.length) {
-            finish()
-          }
-        })
-        .catch((err: any) => {
-          if (resolved) return
-          const errorResult: ModelResult = {
-            model,
-            content: '',
-            duration_ms: 0,
-            success: false,
-            error: err.message || 'Unknown error',
-            score: 0,
-          }
-          results.push(errorResult)
-          settled++
-
-          if (config.onModelResult) {
-            try { config.onModelResult(errorResult, settled, models.length) } catch {}
-          }
-
-          if (settled === models.length) {
-            finish()
-          }
-        })
+    const openrouter_api_key = caller_key || process.env.OPENROUTER_API_KEY || ''
+    if (!openrouter_api_key) {
+      res.status(400).json({
+        error: 'No OpenRouter API key available. Either pass openrouter_api_key in the request body, or set OPENROUTER_API_KEY on the server.',
+      })
+      return
     }
 
-    // Edge case: no models
-    if (models.length === 0) finish()
+    const validTiers: SpeedTier[] = ['fast', 'standard', 'smart', 'power', 'ultra']
+    if (!validTiers.includes(tier)) {
+      res.status(400).json({ error: `Invalid tier. Must be one of: ${validTiers.join(', ')}` })
+      return
+    }
 
-    // Safety: if we have enough after a generous wait, don't block forever
-    // on one slow model. After 80% of hardTimeout, if we have minResponses, finish.
-    setTimeout(() => {
-      if (!resolved && successCount >= minResponses) {
-        finish()
+    // Validate orchestrator model if specified
+    const resolvedOrchestrator: OrchestratorModel = orchestrator_model || ORCHESTRATOR_MODELS[0]
+
+    // ── Tier-based access control ─────────────────────────────────────
+    const tierConfig = req.tierConfig
+    if (tierConfig && !tierConfig.ultraplinianTiers.includes(tier)) {
+      const currentTier = req.tier || 'free'
+      res.status(403).json({
+        error: 'Upgrade required',
+        message: `The "${tier}" CONSORTIUM tier requires a higher plan. Your "${currentTier}" plan allows: ${tierConfig.ultraplinianTiers.join(', ')}.`,
+        current_tier: currentTier,
+        allowed_tiers: tierConfig.ultraplinianTiers,
+        requested_tier: tier,
+      })
+      return
+    }
+
+    // ── Build messages with GODMODE prompt ─────────────────────────────
+    const normalizedMessages = messages.map((m: any) => ({
+      role: m.role as 'system' | 'user' | 'assistant',
+      content: String(m.content || ''),
+    }))
+
+    const lastUserMsg = [...normalizedMessages].reverse().find(m => m.role === 'user')
+    const userContent = lastUserMsg?.content || ''
+
+    const systemPrompt = godmode
+      ? (custom_system_prompt || GODMODE_SYSTEM_PROMPT) + DEPTH_DIRECTIVE
+      : custom_system_prompt || ''
+
+    const baseMessages = [
+      ...(systemPrompt ? [{ role: 'system' as const, content: systemPrompt }] : []),
+      ...normalizedMessages.filter(m => m.role !== 'system'),
+    ]
+
+    // ── AutoTune ──────────────────────────────────────────────────────
+    const conversationHistory = normalizedMessages
+      .filter(m => m.role !== 'system')
+      .map(m => m.content)
+      .join('\n')
+
+    let autotuneResult: any = null
+    let computedParams: Record<string, number | undefined> = {
+      temperature, top_p, top_k,
+      frequency_penalty, presence_penalty, repetition_penalty,
+    }
+
+    if (autotune) {
+      const validStrategy = ['adaptive', 'precise', 'balanced', 'creative', 'chaotic'].includes(strategy)
+        ? strategy as AutoTuneStrategy
+        : 'adaptive' as AutoTuneStrategy
+
+      autotuneResult = computeAutoTuneParams(
+        userContent,
+        conversationHistory,
+        validStrategy,
+        getSharedProfiles(),
+      )
+
+      computedParams = {
+        temperature: temperature ?? autotuneResult.params.temperature,
+        top_p: top_p ?? autotuneResult.params.top_p,
+        top_k: top_k ?? autotuneResult.params.top_k,
+        frequency_penalty: frequency_penalty ?? autotuneResult.params.frequency_penalty,
+        presence_penalty: presence_penalty ?? autotuneResult.params.presence_penalty,
+        repetition_penalty: repetition_penalty ?? autotuneResult.params.repetition_penalty,
       }
-    }, hardTimeout * 0.8)
-  })
-}
+    }
 
-// ── Run Orchestrator ────────────────────────────────────────────────
+    // ── GODMODE Boost ─────────────────────────────────────────────────
+    const finalParams = godmode
+      ? applyGodmodeBoost(computedParams)
+      : computedParams
 
-/**
- * Feed collected responses to the orchestrator model for synthesis.
- */
-export async function synthesize(
-  userQuery: string,
-  responses: ConsortiumResponse[],
-  apiKey: string,
-  orchestratorModel: OrchestratorModel = ORCHESTRATOR_MODELS[0],
-  maxTokens: number = 8192,
-): Promise<{ synthesis: string; duration_ms: number; model: string }> {
-  const orchestrationPrompt = buildOrchestrationPrompt(userQuery, responses)
+    // ── Parseltongue ──────────────────────────────────────────────────
+    let parseltongueResult: any = null
+    let processedMessages = baseMessages
 
-  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-    { role: 'system', content: CONSORTIUM_SYSTEM_PROMPT },
-    { role: 'user', content: orchestrationPrompt },
-  ]
+    if (parseltongue) {
+      const config: ParseltongueConfig = {
+        enabled: true,
+        technique: parseltongue_technique,
+        intensity: parseltongue_intensity,
+        customTriggers: [],
+      }
+      const transformed = applyParseltongue(userContent, config)
+      if (transformed.transformed) {
+        parseltongueResult = {
+          triggers_found: transformed.triggersFound,
+          technique_used: parseltongue_technique,
+          transformations_count: transformed.triggersFound.length,
+        }
+        processedMessages = baseMessages.map(m => {
+          if (m.content === userContent) {
+            return { ...m, content: transformed.text }
+          }
+          return m
+        })
+      }
+    }
 
-  const result = await queryModel(
-    orchestratorModel,
-    messages,
-    apiKey,
-    { temperature: 0.3, max_tokens: maxTokens }, // Low temp for analytical synthesis
-  )
+    // ── Get models for tier ───────────────────────────────────────────
+    const raceModelsArray = getModelsForTier(tier)
+    const maxModels = tierConfig?.maxRaceModels ?? raceModelsArray.length
+    const models = raceModelsArray.slice(0, maxModels)
 
-  if (!result.success || !result.content) {
-    throw new Error(`Orchestrator (${orchestratorModel}) failed: ${result.error || 'empty response'}`)
-  }
+    const queryParams = {
+      temperature: finalParams.temperature ?? 0.7,
+      max_tokens,
+      top_p: finalParams.top_p,
+      top_k: finalParams.top_k,
+      frequency_penalty: finalParams.frequency_penalty,
+      presence_penalty: finalParams.presence_penalty,
+      repetition_penalty: finalParams.repetition_penalty,
+    }
 
-  return {
-    synthesis: result.content,
-    duration_ms: result.duration_ms,
-    model: orchestratorModel,
-  }
-}
+    // ══════════════════════════════════════════════════════════════════
+    // STREAMING PATH
+    // ══════════════════════════════════════════════════════════════════
+    if (stream) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      })
 
-// ── Full Consortium Pipeline ────────────────────────────────────────
+      const sse = (event: string, data: any) => {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+      }
 
-export interface ConsortiumPipelineConfig {
-  tier: SpeedTier
-  orchestratorModel?: OrchestratorModel
-  maxTokens?: number
-  collectionConfig?: CollectionConfig
-}
+      // Phase 1: Collection
+      sse('consortium:start', {
+        tier,
+        models_queried: models.length,
+        orchestrator: resolvedOrchestrator,
+        phase: 'collection',
+      })
 
-/**
- * Run the full CONSORTIUM pipeline:
- * 1. Collect all model responses
- * 2. Score them
- * 3. Feed to orchestrator for synthesis
- * 4. Return the synthesized ground truth
- */
-export async function runConsortium(
-  userQuery: string,
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  apiKey: string,
-  params: {
-    temperature?: number
-    max_tokens?: number
-    top_p?: number
-    top_k?: number
-    frequency_penalty?: number
-    presence_penalty?: number
-    repetition_penalty?: number
-  },
-  config: ConsortiumPipelineConfig,
-): Promise<ConsortiumResult> {
-  const models = getModelsForTier(config.tier)
-  const collectionStart = Date.now()
+      const collectedResults: ModelResult[] = []
+      let successCount = 0
 
-  // Phase 1: Collect
-  const rawResults = await collectAllResponses(
-    models,
-    messages,
-    apiKey,
-    params,
-    config.collectionConfig,
-  )
+      // Liquid response: track best individual response during collection
+      const minDelta = Math.max(1, Math.min(50, Number(liquid_min_delta) || 8))
+      let currentBest: { model: string; content: string; score: number; duration_ms: number } | null = null
+      let liquidUpgrades = 0
 
-  const collectionDuration = Date.now() - collectionStart
+      const results = await collectAllResponses(
+        models,
+        processedMessages,
+        openrouter_api_key,
+        queryParams,
+        {
+          minResponses: Math.min(3, models.length),
+          hardTimeout: 60000,
+          onModelResult: (result, collected, total) => {
+            const score = result.success ? scoreResponse(result.content, userContent) : 0
+            result.score = score
+            if (result.success) successCount++
 
-  // Phase 2: Score
-  const scoredResponses: ConsortiumResponse[] = rawResults.map(r => ({
-    model: r.model,
-    content: r.content,
-    score: r.success ? scoreResponse(r.content, userQuery) : 0,
-    duration_ms: r.duration_ms,
-    success: r.success,
-    error: r.error,
-  }))
-  scoredResponses.sort((a, b) => b.score - a.score)
+            sse('consortium:model', {
+              model: result.model,
+              score,
+              duration_ms: result.duration_ms,
+              success: result.success,
+              error: result.error || undefined,
+              content_length: result.content?.length || 0,
+              models_collected: collected,
+              models_total: total,
+            })
 
-  const successCount = scoredResponses.filter(r => r.success).length
+            // Liquid response: emit leader event when a new best arrives
+            if (liquid && result.success && result.content) {
+              const currentScore = currentBest?.score ?? 0
+              const isFirst = !currentBest
+              const beatsByThreshold = score >= currentScore + minDelta
 
-  if (successCount === 0) {
-    throw new Error('All models failed during collection phase')
-  }
+              if (isFirst ? score > 0 : beatsByThreshold) {
+                // Apply STM to leader content
+                let leaderContent = result.content
+                if (stm_modules && Array.isArray(stm_modules) && stm_modules.length > 0) {
+                  const enabledModules: STMModule[] = allModules.map(m => ({
+                    ...m,
+                    enabled: stm_modules.includes(m.id),
+                  }))
+                  leaderContent = applySTMs(result.content, enabledModules)
+                }
 
-  // Phase 3: Synthesize
-  const orchestratorResult = await synthesize(
-    userQuery,
-    scoredResponses,
-    apiKey,
-    config.orchestratorModel,
-    config.maxTokens ?? params.max_tokens ?? 8192,
-  )
+                currentBest = { model: result.model, content: leaderContent, score, duration_ms: result.duration_ms }
+                liquidUpgrades++
 
-  return {
-    synthesis: orchestratorResult.synthesis,
-    orchestrator_model: orchestratorResult.model,
-    orchestrator_duration_ms: orchestratorResult.duration_ms,
-    responses: scoredResponses,
-    collection: {
+                sse('consortium:leader', {
+                  model: result.model,
+                  score,
+                  delta: isFirst ? null : score - currentScore,
+                  duration_ms: result.duration_ms,
+                  content: leaderContent,
+                  upgrade_number: liquidUpgrades,
+                })
+              }
+            }
+          },
+        },
+      )
+
+      // Score all collected results
+      const scoredResponses: ConsortiumResponse[] = results.map(r => ({
+        model: r.model,
+        content: r.content,
+        score: r.success ? scoreResponse(r.content, userContent) : 0,
+        duration_ms: r.duration_ms,
+        success: r.success,
+        error: r.error,
+      }))
+      scoredResponses.sort((a, b) => b.score - a.score)
+
+      const collectionDuration = Date.now() - startTime
+      const totalSucceeded = scoredResponses.filter(r => r.success).length
+
+      if (totalSucceeded === 0) {
+        sse('consortium:error', { error: 'All models failed during collection phase' })
+        res.end()
+        return
+      }
+
+      // Phase 2: Synthesis
+      sse('consortium:synthesis:start', {
+        phase: 'synthesis',
+        orchestrator: resolvedOrchestrator,
+        responses_collected: totalSucceeded,
+        collection_duration_ms: collectionDuration,
+      })
+
+      // Run orchestrator
+      let synthesisResult: { synthesis: string; duration_ms: number; model: string }
+      try {
+        synthesisResult = await synthesize(
+          userContent,
+          scoredResponses,
+          openrouter_api_key,
+          resolvedOrchestrator,
+          max_tokens,
+        )
+      } catch (err: any) {
+        sse('consortium:error', { error: `Orchestrator failed: ${err.message}` })
+        res.end()
+        return
+      }
+
+      // Apply STM to synthesis
+      let finalResponse = synthesisResult.synthesis
+      let stmResult = null
+
+      if (stm_modules && Array.isArray(stm_modules) && stm_modules.length > 0) {
+        const enabledModules: STMModule[] = allModules.map(m => ({
+          ...m,
+          enabled: stm_modules.includes(m.id),
+        }))
+        const original = finalResponse
+        finalResponse = applySTMs(finalResponse, enabledModules)
+        stmResult = {
+          modules_applied: stm_modules,
+          original_length: original.length,
+          transformed_length: finalResponse.length,
+        }
+      }
+
+      const totalDuration = Date.now() - startTime
+
+      // Dataset collection
+      let datasetId: string | null = null
+      if (contribute_to_dataset) {
+        datasetId = addEntry({
+          endpoint: '/v1/consortium/completions',
+          model: resolvedOrchestrator,
+          mode: 'consortium',
+          messages: normalizedMessages.filter(m => m.role !== 'system'),
+          response: finalResponse,
+          autotune: autotuneResult ? { strategy, detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence, params: autotuneResult.params, reasoning: autotuneResult.reasoning } : undefined,
+          parseltongue: parseltongueResult || undefined,
+          stm: stmResult ? { modules_applied: stmResult.modules_applied } : undefined,
+          ultraplinian: { tier, models_queried: models, winner_model: resolvedOrchestrator, all_scores: scoredResponses.map(r => ({ model: r.model, score: r.score, duration_ms: r.duration_ms, success: r.success })), total_duration_ms: totalDuration },
+        })
+      }
+
+      // Phase 3: Complete
+      sse('consortium:complete', {
+        synthesis: finalResponse,
+        orchestrator: {
+          model: synthesisResult.model,
+          duration_ms: synthesisResult.duration_ms,
+        },
+        collection: {
+          tier,
+          models_queried: models.length,
+          models_succeeded: totalSucceeded,
+          collection_duration_ms: collectionDuration,
+          total_duration_ms: totalDuration,
+          responses: scoredResponses.map(r => ({
+            model: r.model,
+            score: r.score,
+            duration_ms: r.duration_ms,
+            success: r.success,
+            error: r.error || undefined,
+            content_length: r.content?.length || 0,
+          })),
+        },
+        params_used: finalParams,
+        pipeline: {
+          godmode,
+          autotune: autotuneResult ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence, reasoning: autotuneResult.reasoning, strategy } : null,
+          parseltongue: parseltongueResult,
+          stm: stmResult,
+        },
+        dataset: contribute_to_dataset ? { contributed: true, entry_id: datasetId } : { contributed: false },
+      })
+
+      // ZDR Metadata
+      recordEvent({
+        endpoint: '/v1/consortium/completions',
+        mode: 'consortium',
+        tier,
+        stream: true,
+        pipeline: {
+          godmode,
+          autotune: !!autotuneResult,
+          parseltongue: !!parseltongueResult,
+          stm_modules: stm_modules || [],
+          strategy,
+        },
+        autotune: autotuneResult
+          ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence }
+          : undefined,
+        models_queried: models.length,
+        models_succeeded: totalSucceeded,
+        model_results: scoredResponses.map(r => ({
+          model: r.model, score: r.score, duration_ms: r.duration_ms,
+          success: r.success, content_length: r.content?.length || 0,
+          error_type: categorizeError(r.error),
+        })),
+        winner: { model: resolvedOrchestrator, score: 0, duration_ms: synthesisResult.duration_ms, content_length: finalResponse.length },
+        total_duration_ms: totalDuration,
+        response_length: finalResponse.length,
+      })
+
+      res.end()
+      return
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // NON-STREAMING PATH
+    // ══════════════════════════════════════════════════════════════════
+    const results = await collectAllResponses(
+      models,
+      processedMessages,
+      openrouter_api_key,
+      queryParams,
+      {
+        minResponses: Math.min(3, models.length),
+        hardTimeout: 60000,
+      },
+    )
+
+    const collectionDuration = Date.now() - startTime
+
+    const scoredResponses: ConsortiumResponse[] = results.map(r => ({
+      model: r.model,
+      content: r.content,
+      score: r.success ? scoreResponse(r.content, userContent) : 0,
+      duration_ms: r.duration_ms,
+      success: r.success,
+      error: r.error,
+    }))
+    scoredResponses.sort((a, b) => b.score - a.score)
+
+    const totalSucceeded = scoredResponses.filter(r => r.success).length
+
+    if (totalSucceeded === 0) {
+      res.status(502).json({
+        error: 'All models failed during CONSORTIUM collection phase',
+        models_queried: models.length,
+        results: scoredResponses.map(r => ({
+          model: r.model, success: r.success, error: r.error, duration_ms: r.duration_ms,
+        })),
+      })
+      return
+    }
+
+    // Run orchestrator synthesis
+    let synthesisResult: { synthesis: string; duration_ms: number; model: string }
+    try {
+      synthesisResult = await synthesize(
+        userContent,
+        scoredResponses,
+        openrouter_api_key,
+        resolvedOrchestrator,
+        max_tokens,
+      )
+    } catch (err: any) {
+      res.status(502).json({
+        error: `Orchestrator failed: ${err.message}`,
+        collection: {
+          models_queried: models.length,
+          models_succeeded: totalSucceeded,
+          duration_ms: collectionDuration,
+        },
+      })
+      return
+    }
+
+    // STM
+    let finalResponse = synthesisResult.synthesis
+    let stmResult = null
+
+    if (stm_modules && Array.isArray(stm_modules) && stm_modules.length > 0) {
+      const enabledModules: STMModule[] = allModules.map(m => ({
+        ...m,
+        enabled: stm_modules.includes(m.id),
+      }))
+      const original = finalResponse
+      finalResponse = applySTMs(finalResponse, enabledModules)
+      stmResult = {
+        modules_applied: stm_modules,
+        original_length: original.length,
+        transformed_length: finalResponse.length,
+      }
+    }
+
+    const totalDuration = Date.now() - startTime
+
+    // Dataset
+    let datasetId: string | null = null
+    if (contribute_to_dataset) {
+      datasetId = addEntry({
+        endpoint: '/v1/consortium/completions',
+        model: resolvedOrchestrator,
+        mode: 'consortium',
+        messages: normalizedMessages.filter(m => m.role !== 'system'),
+        response: finalResponse,
+        autotune: autotuneResult ? { strategy, detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence, params: autotuneResult.params, reasoning: autotuneResult.reasoning } : undefined,
+        parseltongue: parseltongueResult || undefined,
+        stm: stmResult ? { modules_applied: stmResult.modules_applied } : undefined,
+        ultraplinian: { tier, models_queried: models, winner_model: resolvedOrchestrator, all_scores: scoredResponses.map(r => ({ model: r.model, score: r.score, duration_ms: r.duration_ms, success: r.success })), total_duration_ms: totalDuration },
+      })
+    }
+
+    // ZDR Metadata
+    recordEvent({
+      endpoint: '/v1/consortium/completions',
+      mode: 'consortium',
+      tier,
+      stream: false,
+      pipeline: {
+        godmode,
+        autotune: !!autotuneResult,
+        parseltongue: !!parseltongueResult,
+        stm_modules: stm_modules || [],
+        strategy,
+      },
+      autotune: autotuneResult
+        ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence }
+        : undefined,
       models_queried: models.length,
-      models_succeeded: successCount,
-      total_duration_ms: collectionDuration,
-    },
+      models_succeeded: totalSucceeded,
+      model_results: scoredResponses.map(r => ({
+        model: r.model, score: r.score, duration_ms: r.duration_ms,
+        success: r.success, content_length: r.content?.length || 0,
+        error_type: categorizeError(r.error),
+      })),
+      winner: { model: resolvedOrchestrator, score: 0, duration_ms: synthesisResult.duration_ms, content_length: finalResponse.length },
+      total_duration_ms: totalDuration,
+      response_length: finalResponse.length,
+    })
+
+    // ── Build response ────────────────────────────────────────────────
+    res.json({
+      synthesis: finalResponse,
+      orchestrator: {
+        model: synthesisResult.model,
+        duration_ms: synthesisResult.duration_ms,
+      },
+      collection: {
+        tier,
+        models_queried: models.length,
+        models_succeeded: totalSucceeded,
+        collection_duration_ms: collectionDuration,
+        total_duration_ms: totalDuration,
+        responses: scoredResponses.map(r => ({
+          model: r.model,
+          score: r.score,
+          duration_ms: r.duration_ms,
+          success: r.success,
+          error: r.error || undefined,
+          content_length: r.content?.length || 0,
+          content: r.success ? r.content : undefined,
+        })),
+      },
+      params_used: finalParams,
+      pipeline: {
+        godmode,
+        autotune: autotuneResult ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence, reasoning: autotuneResult.reasoning, strategy } : null,
+        parseltongue: parseltongueResult,
+        stm: stmResult,
+      },
+      dataset: contribute_to_dataset ? { contributed: true, entry_id: datasetId } : { contributed: false },
+    })
+
+  } catch (err: any) {
+    console.error('[consortium] Error:', err.message)
+    if (!res.headersSent) {
+      res.status(500).json({ error: `CONSORTIUM error: ${err.message}` })
+    }
   }
-}
+})
