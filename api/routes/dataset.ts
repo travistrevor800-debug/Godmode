@@ -3,7 +3,7 @@
  *
  * GET    /v1/dataset/stats    — Dataset statistics
  * GET    /v1/dataset/export   — Export full dataset as JSON (JSONL-compatible)
- * DELETE /v1/dataset/:id      — Delete a specific entry (for GDPR-style right to delete)
+ * DELETE /v1/dataset/:id      — Delete a specific entry from the active in-memory buffer
  */
 
 import { Router } from 'express'
@@ -45,7 +45,7 @@ datasetRoutes.get('/export', (req, res) => {
 
 datasetRoutes.delete('/:id', (req, res) => {
   const { id } = req.params
-  const deleted = deleteEntry(id)
+  // Removes only the active process buffer entry; previously exported or published copies are unaffected.\n  const deleted = deleteEntry(id)
 
   if (deleted) {
     res.json({ deleted: true, id })
