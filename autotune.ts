@@ -83,7 +83,6 @@ autotuneRoutes.post('/analyze', (req, res) => {
       baseline_params: result.baselineParams,
     })
   } catch (err: any) {
-    console.error('[autotune]', err)
-    res.status(500).json({ error: 'Internal server error' })
+    res.status(500).json({ error: err.message })
   }
 })
