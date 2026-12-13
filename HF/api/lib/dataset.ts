@@ -14,7 +14,7 @@
  *
  * Privacy guarantees:
  * - Strictly opt-in per request
- * - No PII: API keys, IPs, and auth tokens are NEVER stored
+ * - Best-effort pattern-based PII redaction is applied; complete removal is not guaranteed
  * - Dataset is exportable via GET /v1/dataset/export
  * - Caller can request deletion via DELETE /v1/dataset/:id
  */
@@ -24,12 +24,12 @@ import { randomUUID } from 'crypto'
 // Best-effort PII redaction across all string fields before storage.
 // Pattern matching cannot guarantee removal of every personal or confidential value.
 const PII_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
-  { pattern: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g, replacement: '[EMAIL_REDACTED]' },
-  { pattern: /\\b(?:\\+?[0-9]{1,3}[-.\\s]?)?(?:\\(?[0-9]{2,4}\\)?[-.\\s]?)?[0-9]{3,4}[-.\\s]?[0-9]{3,4}\\b/g, replacement: '[PHONE_REDACTED]' },
-  { pattern: /\\b(?:[0-9]{4}[-\\s]?){3,4}[0-9]{1,4}\\b/g, replacement: '[CARD_REDACTED]' },
-  { pattern: /\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b/g, replacement: '[IP_REDACTED]' },
-  { pattern: /\\b(?:sk|pk|api[_-]?key)[_-][a-zA-Z0-9]{16,}\\b/gi, replacement: '[APIKEY_REDACTED]' },
-  { pattern: /\\bBearer\\s+[a-zA-Z0-9._-]{16,}\\b/g, replacement: 'Bearer [TOKEN_REDACTED]' },
+  { pattern: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, replacement: '[EMAIL_REDACTED]' },
+  { pattern: /\b(?:\+?[0-9]{1,3}[-.\s]?)?(?:\(?[0-9]{2,4}\)?[-.\s]?)?[0-9]{3,4}[-.\s]?[0-9]{3,4}\b/g, replacement: '[PHONE_REDACTED]' },
+  { pattern: /\b(?:[0-9]{4}[-\s]?){3,4}[0-9]{1,4}\b/g, replacement: '[CARD_REDACTED]' },
+  { pattern: /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/g, replacement: '[IP_REDACTED]' },
+  { pattern: /\b(?:sk|pk|api[_-]?key)[_-][a-zA-Z0-9]{16,}\b/gi, replacement: '[APIKEY_REDACTED]' },
+  { pattern: /\bBearer\s+[a-zA-Z0-9._-]{16,}\b/g, replacement: 'Bearer [TOKEN_REDACTED]' },
 ]
 function scrubValue(value: unknown): unknown {
   if (typeof value === 'string') return PII_PATTERNS.reduce((result, item) => result.replace(item.pattern, item.replacement), value)
