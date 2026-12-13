@@ -2,47 +2,25 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in G0DM0D3, please report it responsibly.
+Please do not open a public GitHub issue for security vulnerabilities. Report the issue privately to the repository maintainers and include a description, reproduction steps, impact, and any suggested mitigation.
 
-**Please do NOT open a public GitHub issue for security vulnerabilities.**
+## Scope
 
-### What to include
+In scope: API authentication and authorization, API routes, frontend application, dependencies, and deployment/container configuration.
 
-- Description of the vulnerability
-- Steps to reproduce
-- Impact assessment
-- Suggested fix (if you have one)
+## Security Design and Operational Limitations
 
-### Response timeline
+- **Authentication:** API routes require a configured bearer key. Anonymous access is available only outside production when `GODMODE_ALLOW_ANONYMOUS=true` is explicitly set.
+- **Rate limiting:** The current limiter uses process-local memory. Counters reset on restart and are not shared across replicas. Use a shared Redis-backed limiter for multi-instance production deployments.
+- **Dataset collection:** Collection is opt-in and uses best-effort pattern-based redaction across stored string fields. This does not guarantee that all personal, confidential, or sensitive information is removed.
+- **Dataset deletion:** The delete endpoint removes an entry from the active in-memory buffer only. It cannot retract data already exported or published to an external dataset.
+- **Container:** The Hugging Face Docker image runs as a non-root user and installs curl for its health check.
+- **Secrets:** Store API keys in the deployment platform's secret manager. Never commit credentials.
 
-- **Acknowledgement:** within 48 hours
-- **Initial assessment:** within 7 days
-- **Fix or mitigation:** within 30 days for critical issues
+## Production Checklist
 
-### Scope
-
-In scope:
-- The G0DM0D3 API server (`api/`)
-- The frontend application (`src/`)
-- Docker / deployment configuration
-- Authentication and authorization logic
-
-Out of scope:
-- Third-party dependencies (report upstream, but let us know)
-- Social engineering attacks
-- Denial of service attacks against hosted instances
-
-## Supported Versions
-
-| Version | Supported |
-|---------|-----------|
-| 0.4.x   | Yes       |
-| < 0.4   | No        |
-
-## Security Design
-
-- **Authentication:** Bearer token with constant-time comparison (timing-attack resistant)
-- **Rate limiting:** Tier-aware sliding window (per-minute + per-day + lifetime)
-- **Headers:** HSTS, CSP, X-Content-Type-Options, X-Frame-Options, Permissions-Policy
-- **Docker:** Non-root containers, minimal base images
-- **Data:** Zero PII storage, opt-in dataset collection only
+1. Set `NODE_ENV=production`.
+2. Configure a strong `GODMODE_API_KEY` or `GODMODE_API_KEYS` secret.
+3. Never enable anonymous access in production.
+4. Configure a shared rate limiter before scaling to multiple replicas.
+5. Review dataset publication, retention, and deletion requirements before enabling automatic publishing.
