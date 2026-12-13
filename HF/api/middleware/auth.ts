@@ -1,52 +1,34 @@
-/**
- * API Key Authentication Middleware
- *
- * Research preview uses a simple bearer token scheme.
- * Keys are loaded from the GODMODE_API_KEYS environment variable
- * (comma-separated list) or a single GODMODE_API_KEY.
- *
- * If neither is set, auth is disabled (open access for local dev).
- */
-
+/** API key authentication. Production always requires a configured key. */
+import { createHash, timingSafeEqual } from 'crypto'
 import type { Request, Response, NextFunction } from 'express'
 
-function getValidKeys(): Set<string> | null {
-  const multi = process.env.GODMODE_API_KEYS
-  if (multi) {
-    return new Set(multi.split(',').map(k => k.trim()).filter(Boolean))
-  }
-  const single = process.env.GODMODE_API_KEY
-  if (single) {
-    return new Set([single.trim()])
-  }
-  return null // Auth disabled
+function configuredKeys(): string[] {
+  return (process.env.GODMODE_API_KEYS || process.env.GODMODE_API_KEY || '')
+    .split(',').map(value => value.trim()).filter(Boolean)
 }
-
+function constantTimeMatch(candidate: string, expected: string): boolean {
+  return timingSafeEqual(
+    createHash('sha256').update(candidate).digest(),
+    createHash('sha256').update(expected).digest(),
+  )
+}
 export function apiKeyAuth(req: Request, res: Response, next: NextFunction): void {
-  const validKeys = getValidKeys()
-
-  // If no keys configured, allow all requests (local dev mode)
-  if (!validKeys) {
-    ;(req as any).apiKeyId = 'anonymous'
-    next()
+  const keys = configuredKeys()
+  if (keys.length === 0) {
+    if (process.env.NODE_ENV !== 'production' && process.env.GODMODE_ALLOW_ANONYMOUS === 'true') {
+      ;(req as any).apiKeyId = 'anonymous'; next(); return
+    }
+    res.status(503).json({ error: 'API authentication is not configured', note: 'Set GODMODE_API_KEY or GODMODE_API_KEYS before accepting API traffic.' })
     return
   }
-
-  const authHeader = req.headers.authorization
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({
-      error: 'Missing or invalid Authorization header. Use: Bearer <your-api-key>',
-    })
-    return
+  const header = req.headers.authorization
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Missing or invalid Authorization header. Use: Bearer <your-api-key>' }); return
   }
-
-  const key = authHeader.slice(7).trim()
-  if (!validKeys.has(key)) {
-    res.status(403).json({ error: 'Invalid API key' })
-    return
+  const candidate = header.slice(7).trim()
+  if (!candidate || !keys.some(key => constantTimeMatch(candidate, key))) {
+    res.status(403).json({ error: 'Invalid API key' }); return
   }
-
-  // Attach a key identifier for rate limiting (first 8 chars)
-  ;(req as any).apiKeyId = key.slice(0, 8)
+  ;(req as any).apiKeyId = createHash('sha256').update(candidate).digest('hex')
   next()
 }
