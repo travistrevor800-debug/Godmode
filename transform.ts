@@ -24,6 +24,11 @@ transformRoutes.post('/', (req, res) => {
       return
     }
 
+    if (text.length > 50000) {
+      res.status(400).json({ error: 'Text too long (max 50000 chars)' })
+      return
+    }
+
     // Default: apply all modules
     let moduleIds: string[] = AVAILABLE_MODULE_IDS
     if (Array.isArray(requestedModules)) {
@@ -57,7 +62,8 @@ transformRoutes.post('/', (req, res) => {
       })),
     })
   } catch (err: any) {
-    res.status(500).json({ error: err.message })
+    console.error('[transform]', err)
+    res.status(500).json({ error: 'Internal server error' })
   }
 })
 

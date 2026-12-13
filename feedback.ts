@@ -91,7 +91,8 @@ feedbackRoutes.post('/', (req, res) => {
       learned: feedbackState.learnedProfiles[context_type].sampleCount >= 3,
     })
   } catch (err: any) {
-    res.status(500).json({ error: err.message })
+    console.error('[feedback]', err)
+    res.status(500).json({ error: 'Internal server error' })
   }
 })
 

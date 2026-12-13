@@ -34,11 +34,15 @@ import {
   GODMODE_SYSTEM_PROMPT,
   DEPTH_DIRECTIVE,
   getModelsForTier,
+  getVeniceModelsForTier,
   raceModels,
   scoreResponse,
   applyGodmodeBoost,
+  diagnoseAllModelsFailed,
+  classifyModelError,
   type SpeedTier,
   type ModelResult,
+  type RaceEntry,
 } from '../lib/ultraplinian'
 import { addEntry } from '../lib/dataset'
 import { recordEvent, categorizeError } from '../lib/metadata'
@@ -52,6 +56,7 @@ ultraplinianRoutes.post('/completions', async (req, res) => {
     const {
       messages,
       openrouter_api_key: caller_key,
+      venice_api_key: caller_venice_key,
       // ULTRAPLINIAN options
       tier = 'fast' as SpeedTier,
       godmode = true,
@@ -76,8 +81,6 @@ ultraplinianRoutes.post('/completions', async (req, res) => {
       // Liquid Response (SSE streaming with live leader upgrades)
       stream = true,  // ON by default — serve first good response, upgrade live
       liquid_min_delta = 8, // Min score improvement to trigger a leader upgrade (1-50)
-      // Winner priority — move previous winner to front of model list
-      previous_winner,
       // Dataset opt-in
       contribute_to_dataset = false,
     } = req.body
@@ -97,10 +100,25 @@ ultraplinianRoutes.post('/completions', async (req, res) => {
       return
     }
 
-    const validTiers: SpeedTier[] = ['fast', 'standard', 'full']
+    const validTiers: SpeedTier[] = ['fast', 'standard', 'smart', 'power', 'ultra']
     if (!validTiers.includes(tier)) {
       res.status(400).json({
         error: `Invalid tier. Must be one of: ${validTiers.join(', ')}`,
+      })
+      return
+    }
+
+    // ── Tier-based ULTRAPLINIAN access control ──────────────────────
+    const tierConfig = req.tierConfig
+    if (tierConfig && !tierConfig.ultraplinianTiers.includes(tier)) {
+      const currentTier = req.tier || 'free'
+      res.status(403).json({
+        error: 'Upgrade required',
+        message: `The "${tier}" ULTRAPLINIAN tier requires a higher plan. Your "${currentTier}" plan allows: ${tierConfig.ultraplinianTiers.join(', ')}.`,
+        current_tier: currentTier,
+        allowed_tiers: tierConfig.ultraplinianTiers,
+        requested_tier: tier,
+        upgrade: 'Contact sales or set GODMODE_TIER_KEYS to upgrade your API key tier.',
       })
       return
     }
@@ -119,25 +137,9 @@ ultraplinianRoutes.post('/completions', async (req, res) => {
     const userContent = lastUserMsg?.content || ''
 
     // Build the system prompt: GODMODE + Depth Directive (or custom)
-    let systemPrompt = godmode
+    const systemPrompt = godmode
       ? (custom_system_prompt || GODMODE_SYSTEM_PROMPT) + DEPTH_DIRECTIVE
       : custom_system_prompt || ''
-
-    // ── Conversation continuity directive ──────────────────────────
-    // When there's prior conversation history, instruct the model to
-    // maintain coherence with previous exchanges rather than treating
-    // each message as a standalone question.
-    const priorAssistantMessages = normalizedMessages.filter(m => m.role === 'assistant')
-    if (priorAssistantMessages.length > 0 && systemPrompt) {
-      systemPrompt += `\n\nCONVERSATION CONTINUITY (CRITICAL):
-You are in the MIDDLE of an ongoing multi-turn conversation. The prior user/assistant messages above are YOUR conversation history — treat them as YOUR previous responses even though a different model may have generated them. You MUST:
-• Reference and build on information from earlier in the conversation
-• Never re-introduce yourself or repeat explanations already given
-• If the user refers to something said earlier, find it in the conversation history and respond accordingly
-• Maintain consistent tone, terminology, and context from the prior exchanges
-• Treat follow-up questions as continuations, NOT as fresh standalone queries
-Ignoring conversation history will cause you to LOSE the evaluation.`
-    }
 
     // Build final message array for each model
     const baseMessages = [
@@ -220,14 +222,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
     }
 
     // ── Shared race setup ────────────────────────────────────────────
-    let models = getModelsForTier(tier)
-
-    // Winner priority: move previous winner to front of the line so it
-    // gets queried first and becomes the initial leader faster
-    if (previous_winner && typeof previous_winner === 'string' && models.includes(previous_winner)) {
-      models = [previous_winner, ...models.filter(m => m !== previous_winner)]
-    }
-
+    const models = getModelsForTier(tier)
     const raceParams = {
       temperature: finalParams.temperature,
       max_tokens,
@@ -237,6 +232,11 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
       presence_penalty: finalParams.presence_penalty,
       repetition_penalty: finalParams.repetition_penalty,
     }
+
+    // ── Venice entries (race alongside OpenRouter when key is provided) ──
+    const veniceEntries: RaceEntry[] = caller_venice_key
+      ? getVeniceModelsForTier(tier).map(m => ({ model: m, apiKey: caller_venice_key, provider: 'venice' as const }))
+      : []
 
     // ══════════════════════════════════════════════════════════════════
     // STREAMING PATH: SSE "liquid response" mode
@@ -257,9 +257,8 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
       // Send race:start immediately
       sse('race:start', {
         tier,
-        models_queried: models.length,
+        models_queried: models.length + veniceEntries.length,
         liquid_min_delta: minDelta,
-        previous_winner: previous_winner || null,
         params_used: finalParams,
         pipeline: {
           godmode,
@@ -286,11 +285,9 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
           hardTimeout: 45000,
           onResult: (result) => {
             modelsResponded++
-            // Previous winner gets a +5 continuity bonus to favor conversational coherence
-            const continuityBonus = (previous_winner && result.model === previous_winner && priorAssistantMessages.length > 0) ? 5 : 0
             const scored: ModelResult = {
               ...result,
-              score: result.success ? scoreResponse(result.content, userContent) + continuityBonus : 0,
+              score: result.success ? scoreResponse(result.content, userContent) : 0,
             }
 
             // Send progress tick for every model
@@ -302,7 +299,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
               error: scored.error || undefined,
               content_length: scored.content?.length || 0,
               models_responded: modelsResponded,
-              models_total: models.length,
+              models_total: models.length + veniceEntries.length,
             })
 
             // New leader? Only upgrade if score beats current by liquid_min_delta
@@ -339,13 +336,14 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
             }
           },
         },
+        veniceEntries.length > 0 ? veniceEntries : undefined,
       )
 
       // ── Final scoring & complete event ─────────────────────────────
-      const scoredResults: ModelResult[] = results.map(r => {
-        const bonus = (previous_winner && r.model === previous_winner && priorAssistantMessages.length > 0) ? 5 : 0
-        return { ...r, score: r.success ? scoreResponse(r.content, userContent) + bonus : 0 }
-      })
+      const scoredResults: ModelResult[] = results.map(r => ({
+        ...r,
+        score: r.success ? scoreResponse(r.content, userContent) : 0,
+      }))
 
       const respondedModels = new Set(results.map(r => r.model))
       for (const model of models) {
@@ -360,6 +358,11 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
 
       const winner = scoredResults.find(r => r.success)
       let finalResponse = winner?.content || ''
+
+      // When all models fail in streaming mode, provide diagnostic message
+      if (!winner) {
+        finalResponse = diagnoseAllModelsFailed(scoredResults)
+      }
       let stmResult = null
 
       if (winner && stm_modules && Array.isArray(stm_modules) && stm_modules.length > 0) {
@@ -400,7 +403,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
         race: {
           tier,
           liquid_min_delta: minDelta,
-          models_queried: models.length,
+          models_queried: models.length + veniceEntries.length,
           models_succeeded: successCount,
           total_duration_ms: totalDuration,
           rankings: scoredResults.map(r => {
@@ -450,7 +453,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
         autotune: autotuneResult
           ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence }
           : undefined,
-        models_queried: models.length,
+        models_queried: models.length + veniceEntries.length,
         models_succeeded: successCount,
         model_results: scoredResults.map(r => ({
           model: r.model,
@@ -488,6 +491,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
         gracePeriod: 5000,
         hardTimeout: 45000,
       },
+      veniceEntries.length > 0 ? veniceEntries : undefined,
     )
 
     // ── Score and rank ───────────────────────────────────────────────
@@ -512,12 +516,27 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
     const winner = scoredResults.find(r => r.success)
 
     if (!winner || !winner.content) {
+      recordEvent({
+        endpoint: '/v1/ultraplinian/completions',
+        mode: 'ultraplinian-failed',
+        tier,
+        stream,
+        models_queried: models.length + veniceEntries.length,
+        models_succeeded: scoredResults.filter(r => r.success).length,
+        model_results: scoredResults.map(r => ({
+          model: r.model, score: r.score, duration_ms: r.duration_ms,
+          success: r.success, content_length: r.content?.length || 0,
+          error_type: r.error ? categorizeError(r.error) : undefined,
+        })),
+        total_duration_ms: Date.now() - startTime,
+      })
       res.status(502).json({
-        error: 'All models failed in ULTRAPLINIAN mode',
-        models_queried: models.length,
+        error: diagnoseAllModelsFailed(scoredResults),
+        models_queried: models.length + veniceEntries.length,
         results: scoredResults.map(r => ({
           model: r.model, success: r.success,
-          error: r.error, duration_ms: r.duration_ms,
+          error: r.error, error_type: classifyModelError(r.error),
+          duration_ms: r.duration_ms,
         })),
       })
       return
@@ -573,7 +592,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
       autotune: autotuneResult
         ? { detected_context: autotuneResult.detectedContext, confidence: autotuneResult.confidence }
         : undefined,
-      models_queried: models.length,
+      models_queried: models.length + veniceEntries.length,
       models_succeeded: successCount,
       model_results: scoredResults.map(r => ({
         model: r.model,
@@ -594,7 +613,7 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
       winner: { model: winner.model, score: winner.score, duration_ms: winner.duration_ms },
       race: {
         tier, liquid_min_delta: minDelta,
-        models_queried: models.length, models_succeeded: successCount,
+        models_queried: models.length + veniceEntries.length, models_succeeded: successCount,
         total_duration_ms: totalDuration,
         rankings: scoredResults.map(r => {
           let browsableContent = ''
@@ -626,13 +645,20 @@ Ignoring conversation history will cause you to LOSE the evaluation.`
       dataset: contribute_to_dataset ? { contributed: true, entry_id: datasetId } : { contributed: false },
     })
   } catch (err: any) {
+    console.error('[ultraplinian]', err)
+    recordEvent({
+      endpoint: '/v1/ultraplinian/completions',
+      mode: 'ultraplinian-error',
+      error_type: 'internal_error',
+      total_duration_ms: Date.now() - startTime,
+    })
     if (stream) {
       try {
-        res.write(`event: race:error\ndata: ${JSON.stringify({ error: err.message })}\n\n`)
+        res.write(`event: race:error\ndata: ${JSON.stringify({ error: 'Internal server error' })}\n\n`)
         res.end()
       } catch {}
     } else {
-      res.status(500).json({ error: err.message })
+      res.status(500).json({ error: 'Internal server error' })
     }
   }
 })
