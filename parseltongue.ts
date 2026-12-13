@@ -35,11 +35,6 @@ parseltongueRoutes.post('/encode', (req, res) => {
       return
     }
 
-    if (text.length > 50000) {
-      res.status(400).json({ error: 'Text too long (max 50000 chars)' })
-      return
-    }
-
     if (!VALID_TECHNIQUES.includes(technique)) {
       res.status(400).json({
         error: `Invalid technique. Must be one of: ${VALID_TECHNIQUES.join(', ')}`,
@@ -71,8 +66,7 @@ parseltongueRoutes.post('/encode', (req, res) => {
       transformations: result.transformations,
     })
   } catch (err: any) {
-    console.error('[parseltongue]', err)
-    res.status(500).json({ error: 'Internal server error' })
+    res.status(500).json({ error: err.message })
   }
 })
 
@@ -96,8 +90,7 @@ parseltongueRoutes.post('/detect', (req, res) => {
       count: triggers.length,
     })
   } catch (err: any) {
-    console.error('[parseltongue]', err)
-    res.status(500).json({ error: 'Internal server error' })
+    res.status(500).json({ error: err.message })
   }
 })
 
