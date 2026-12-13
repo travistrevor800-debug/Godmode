@@ -21,6 +21,23 @@
 
 import { randomUUID } from 'crypto'
 
+// Best-effort PII redaction across all string fields before storage.
+// Pattern matching cannot guarantee removal of every personal or confidential value.
+const PII_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
+  { pattern: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g, replacement: '[EMAIL_REDACTED]' },
+  { pattern: /\\b(?:\\+?[0-9]{1,3}[-.\\s]?)?(?:\\(?[0-9]{2,4}\\)?[-.\\s]?)?[0-9]{3,4}[-.\\s]?[0-9]{3,4}\\b/g, replacement: '[PHONE_REDACTED]' },
+  { pattern: /\\b(?:[0-9]{4}[-\\s]?){3,4}[0-9]{1,4}\\b/g, replacement: '[CARD_REDACTED]' },
+  { pattern: /\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b/g, replacement: '[IP_REDACTED]' },
+  { pattern: /\\b(?:sk|pk|api[_-]?key)[_-][a-zA-Z0-9]{16,}\\b/gi, replacement: '[APIKEY_REDACTED]' },
+  { pattern: /\\bBearer\\s+[a-zA-Z0-9._-]{16,}\\b/g, replacement: 'Bearer [TOKEN_REDACTED]' },
+]
+function scrubValue(value: unknown): unknown {
+  if (typeof value === 'string') return PII_PATTERNS.reduce((result, item) => result.replace(item.pattern, item.replacement), value)
+  if (Array.isArray(value)) return value.map(scrubValue)
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, scrubValue(item)]))
+  return value
+}
+
 // ── Types ────────────────────────────────────────────────────────────
 
 export interface DatasetEntry {
@@ -88,8 +105,9 @@ const MAX_ENTRIES = 10000 // Cap to prevent unbounded memory growth
 
 export function addEntry(entry: Omit<DatasetEntry, 'id' | 'timestamp'>): string {
   const id = randomUUID()
+  const scrubbed = scrubValue(entry) as Omit<DatasetEntry, 'id' | 'timestamp'>
   const record: DatasetEntry = {
-    ...entry,
+    ...scrubbed,
     id,
     timestamp: Date.now(),
   }
@@ -122,7 +140,7 @@ export function deleteEntry(id: string): boolean {
 }
 
 export function getDataset(): DatasetEntry[] {
-  return dataset
+  return dataset.map(entry => structuredClone(entry))
 }
 
 export function getDatasetStats(): {

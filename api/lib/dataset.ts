@@ -139,15 +139,18 @@ function scrubPII(text: string): string {
   return result
 }
 
-function scrubEntryPII(entry: Omit<DatasetEntry, 'id' | 'timestamp'>): Omit<DatasetEntry, 'id' | 'timestamp'> {
-  return {
-    ...entry,
-    messages: entry.messages.map(m => ({
-      ...m,
-      content: typeof m.content === 'string' ? scrubPII(m.content) : m.content,
-    })),
-    response: scrubPII(entry.response),
+function scrubValue(value: unknown): unknown {
+  if (typeof value === 'string') return scrubPII(value)
+  if (Array.isArray(value)) return value.map(scrubValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, scrubValue(item)]))
   }
+  return value
+}
+
+function scrubEntryPII(entry: Omit<DatasetEntry, 'id' | 'timestamp'>): Omit<DatasetEntry, 'id' | 'timestamp'> {
+  // Redact strings throughout nested fields, not only message/response bodies.
+  return scrubValue(entry) as Omit<DatasetEntry, 'id' | 'timestamp'>
 }
 
 // ── Public API ───────────────────────────────────────────────────────
@@ -192,7 +195,7 @@ export function deleteEntry(id: string): boolean {
 }
 
 export function getDataset(): DatasetEntry[] {
-  return [...dataset]
+  return dataset.map(entry => structuredClone(entry))
 }
 
 export function getDatasetStats(): {
