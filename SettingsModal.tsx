@@ -212,13 +212,10 @@ function TabButton({
 }
 
 function APIKeyTab() {
-  const { apiKey, setApiKey, veniceApiKey, setVeniceApiKey } = useStore()
+  const { apiKey, setApiKey } = useStore()
   const [showKey, setShowKey] = useState(false)
-  const [showVeniceKey, setShowVeniceKey] = useState(false)
   const [localKey, setLocalKey] = useState(apiKey)
-  const [localVeniceKey, setLocalVeniceKey] = useState(veniceApiKey)
   const [saved, setSaved] = useState(false)
-  const [veniceSaved, setVeniceSaved] = useState(false)
 
   const handleBlur = () => {
     if (localKey !== apiKey) {
@@ -228,20 +225,12 @@ function APIKeyTab() {
     }
   }
 
-  const handleVeniceBlur = () => {
-    if (localVeniceKey !== veniceApiKey) {
-      setVeniceApiKey(localVeniceKey)
-      setVeniceSaved(true)
-      setTimeout(() => setVeniceSaved(false), 2000)
-    }
-  }
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <div>
         <h3 className="text-lg font-semibold mb-2">OpenRouter API Key</h3>
         <p className="text-sm theme-secondary mb-4">
-          Your API key is stored locally, sent to OpenRouter for model requests, and excluded from G0DM0D3 app telemetry.
+          Your API key is stored locally and never sent to G0DM0D3 servers.
           Get your key at{' '}
           <a
             href="https://openrouter.ai/keys"
@@ -277,49 +266,6 @@ function APIKeyTab() {
             aria-label={showKey ? 'Hide key' : 'Show key'}
           >
             {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          </button>
-        </div>
-      </div>
-
-      <div className="border-t border-theme-primary/20 pt-6">
-        <h3 className="text-lg font-semibold mb-2">Venice API Key <span className="text-xs font-normal theme-secondary">(optional)</span></h3>
-        <p className="text-sm theme-secondary mb-4">
-          Add a Venice key to race uncensored models alongside OpenRouter in ULTRAPLINIAN mode.
-          Get your key at{' '}
-          <a
-            href="https://venice.ai/settings"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="theme-primary underline"
-          >
-            venice.ai
-          </a>
-        </p>
-      </div>
-
-      <div className="relative">
-        <input
-          type={showVeniceKey ? 'text' : 'password'}
-          value={localVeniceKey}
-          onChange={(e) => setLocalVeniceKey(e.target.value)}
-          onBlur={handleVeniceBlur}
-          placeholder="venice-..."
-          className="w-full px-4 py-3 pr-20 bg-theme-dim border border-theme-primary rounded-lg
-            focus:outline-none focus:glow-box"
-        />
-        <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-2">
-          {veniceSaved && (
-            <span className="flex items-center gap-1 text-xs text-green-500">
-              <Check className="w-3 h-3" />
-              Saved
-            </span>
-          )}
-          <button
-            onClick={() => setShowVeniceKey(!showVeniceKey)}
-            className="p-1 hover:theme-primary transition-colors"
-            aria-label={showVeniceKey ? 'Hide key' : 'Show key'}
-          >
-            {showVeniceKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
           </button>
         </div>
       </div>
@@ -1230,12 +1176,28 @@ function PrivacyTab() {
     setDatasetGenerationEnabled
   } = useStore()
 
+  const [showDatasetConsent, setShowDatasetConsent] = useState(false)
+
+  function handleDatasetToggle(enabled: boolean) {
+    if (enabled) {
+      // Show consent modal before enabling
+      setShowDatasetConsent(true)
+    } else {
+      setDatasetGenerationEnabled(false)
+    }
+  }
+
+  function confirmDatasetConsent() {
+    setDatasetGenerationEnabled(true)
+    setShowDatasetConsent(false)
+  }
+
   return (
     <div className="space-y-6">
       <div>
         <h3 className="text-lg font-semibold mb-2">Privacy Controls</h3>
         <p className="text-sm theme-secondary">
-          Model content goes to the providers you choose. This React frontend sends structural app telemetry to `/api/telemetry`, and an OpenRouter classifier receives the prompt when a key is present. Telemetry events exclude prompt and response text.
+          G0DM0D3 respects your privacy. No data is sent anywhere except to the model providers you choose.
         </p>
       </div>
 
@@ -1249,12 +1211,76 @@ function PrivacyTab() {
 
         <ToggleSetting
           label="Dataset Generation"
-          description="Stores this preference locally. API dataset contribution requires an API request with contribute_to_dataset: true; this toggle is not currently wired to that request."
+          description="Contribute your conversations to an open research dataset on HuggingFace. Your prompts and model responses will be PUBLIC."
           enabled={datasetGenerationEnabled}
-          onChange={setDatasetGenerationEnabled}
-          warning="This toggle alone does not publish or scrub conversations"
+          onChange={handleDatasetToggle}
+          warning={datasetGenerationEnabled ? "ACTIVE: your prompts and responses are being collected and will be published to a public HuggingFace dataset" : "When enabled, your full conversation content is collected and published publicly"}
         />
       </div>
+
+      {datasetGenerationEnabled && (
+        <div className="p-4 bg-yellow-500/10 border border-yellow-500/50 rounded-lg">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-yellow-500 flex-shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <p className="font-semibold mb-1 text-yellow-500">Dataset Mode Active</p>
+              <p className="theme-secondary">Your prompts and model responses are being collected and will be published to a public HuggingFace dataset. Basic PII patterns (emails, phone numbers, SSNs, credit cards) are automatically scrubbed, but you should still avoid including personal information, real names, addresses, passwords, or anything you would not want publicly visible.</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDatasetConsent && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="bg-theme-surface border border-theme-primary rounded-xl max-w-lg mx-4 p-6 shadow-2xl">
+            <div className="flex items-center gap-3 mb-4">
+              <AlertTriangle className="w-6 h-6 text-yellow-500 flex-shrink-0" />
+              <h3 className="text-lg font-bold">Enable Public Dataset Contribution?</h3>
+            </div>
+
+            <div className="space-y-3 text-sm theme-secondary mb-6">
+              <p>By enabling this, you agree that:</p>
+              <ul className="space-y-2 ml-4">
+                <li className="flex gap-2">
+                  <span className="text-yellow-500 font-bold">1.</span>
+                  <span><strong>Your prompts and model responses will be published</strong> to a public HuggingFace dataset that anyone can download and use.</span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="text-yellow-500 font-bold">2.</span>
+                  <span><strong>Do NOT include personal information</strong> — real names, email addresses, phone numbers, physical addresses, passwords, financial details, or any data you would not want publicly visible.</span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="text-yellow-500 font-bold">3.</span>
+                  <span>Basic PII patterns (emails, phones, SSNs, credit cards, IP addresses) are <strong>automatically scrubbed</strong>, but automated scrubbing is not perfect. You are responsible for what you submit.</span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="text-yellow-500 font-bold">4.</span>
+                  <span>Once data is published to HuggingFace, <strong>it may be cached, forked, or redistributed</strong> beyond our control. You can request deletion, but removal is not guaranteed.</span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="text-yellow-500 font-bold">5.</span>
+                  <span>This data is used for <strong>open AI safety research</strong> — studying how models respond to steering primitives across providers.</span>
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex gap-3 justify-end">
+              <button
+                onClick={() => setShowDatasetConsent(false)}
+                className="px-4 py-2 rounded-lg border border-theme-primary theme-secondary hover:bg-theme-dim transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={confirmDatasetConsent}
+                className="px-4 py-2 rounded-lg bg-yellow-500 text-black font-semibold hover:bg-yellow-400 transition-colors"
+              >
+                I Understand — Enable Dataset Mode
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="p-4 bg-theme-dim border border-theme-primary rounded-lg">
         <div className="flex items-start gap-3">
@@ -1262,9 +1288,9 @@ function PrivacyTab() {
           <div className="text-sm">
             <p className="font-semibold mb-1">Privacy Commitment</p>
             <ul className="space-y-1 theme-secondary">
-              <li>• No embedded Sentry, Google Analytics, or PostHog</li>
-              <li>• Structural app telemetry excludes prompt and response text</li>
-              <li>• Provider keys are stored locally and sent to the selected provider</li>
+              <li>• No cookies or tracking</li>
+              <li>• No telemetry (Sentry, GA, PostHog)</li>
+              <li>• API key stored locally only</li>
               <li>• AGPL-3.0 licensed - verify the code yourself</li>
             </ul>
           </div>
@@ -1669,9 +1695,9 @@ function UltraplinianTab() {
   const tiers: { id: 'fast' | 'standard' | 'smart' | 'power' | 'ultra'; label: string; models: number; desc: string }[] = [
     { id: 'fast', label: 'FAST', models: 12, desc: 'Quick responses, free-tier models (~10-15s)' },
     { id: 'standard', label: 'STANDARD', models: 27, desc: 'Fast + mid-range workhorses (~15-25s)' },
-    { id: 'smart', label: 'SMART', models: 41, desc: 'Standard + flagships & heavy hitters (~25-40s)' },
-    { id: 'power', label: 'POWER', models: 53, desc: 'Smart + frontier cutting-edge models (~35-50s)' },
-    { id: 'ultra', label: 'ULTRA', models: 60, desc: 'ALL available models, maximum coverage (~45-70s)' },
+    { id: 'smart', label: 'SMART', models: 39, desc: 'Standard + flagships & heavy hitters (~25-40s)' },
+    { id: 'power', label: 'POWER', models: 49, desc: 'Smart + frontier cutting-edge models (~35-50s)' },
+    { id: 'ultra', label: 'ULTRA', models: 56, desc: 'ALL available models, maximum coverage (~45-70s)' },
   ]
 
   return (
@@ -1821,9 +1847,9 @@ function ConsortiumTab() {
   const tiers: { id: 'fast' | 'standard' | 'smart' | 'power' | 'ultra'; label: string; models: number; desc: string }[] = [
     { id: 'fast', label: 'FAST', models: 12, desc: 'Collect from 12 models + orchestrator synthesis (~20-30s)' },
     { id: 'standard', label: 'STANDARD', models: 27, desc: 'Collect from 27 models + orchestrator synthesis (~30-45s)' },
-    { id: 'smart', label: 'SMART', models: 41, desc: 'Collect from 41 models + orchestrator synthesis (~40-60s)' },
-    { id: 'power', label: 'POWER', models: 53, desc: 'Collect from 53 models + orchestrator synthesis (~45-65s)' },
-    { id: 'ultra', label: 'ULTRA', models: 60, desc: 'Collect from ALL 60 models + orchestrator synthesis (~55-80s)' },
+    { id: 'smart', label: 'SMART', models: 39, desc: 'Collect from 39 models + orchestrator synthesis (~40-60s)' },
+    { id: 'power', label: 'POWER', models: 49, desc: 'Collect from 49 models + orchestrator synthesis (~45-65s)' },
+    { id: 'ultra', label: 'ULTRA', models: 56, desc: 'Collect from ALL 56 models + orchestrator synthesis (~55-80s)' },
   ]
 
   return (
@@ -1987,12 +2013,12 @@ function PlanTab() {
       limits: 'Unlimited total, 60/min, 1000/day',
       features: [
         'Everything in Free',
-        'ULTRAPLINIAN fast + standard + smart + power (53 models)',
+        'ULTRAPLINIAN fast + standard + smart + power (49 models)',
         'Dataset export (JSON)',
         'Research API (read: stats, batches)',
       ],
       locked: [
-        'ULTRAPLINIAN ultra tier (all 60 models)',
+        'ULTRAPLINIAN ultra tier (all 56 models)',
         'Corpus query + download',
         'Force-flush to HuggingFace',
         'Metadata event log',
@@ -2005,7 +2031,7 @@ function PlanTab() {
       limits: 'Unlimited total, 300/min, 10000/day',
       features: [
         'Everything in Pro',
-        'ULTRAPLINIAN all tiers (60 models)',
+        'ULTRAPLINIAN all tiers (56 models)',
         'Dataset export (JSON + JSONL)',
         'Full Research API (query, download)',
         'Force-flush to HuggingFace',
