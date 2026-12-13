@@ -5,73 +5,40 @@
  * and the flagship ULTRAPLINIAN multi-model racing mode as a REST API.
  *
  * Includes opt-in dataset collection for building an open source research dataset.
- * Enterprise paywall: tier-based access control (free/pro/enterprise).
  *
  * Designed for deployment on Hugging Face Spaces (Docker) or any container host.
  */
 
 import express from 'express'
 import cors from 'cors'
-import helmet from 'helmet'
+import path from 'path'
 import { rateLimit } from './middleware/rateLimit'
 import { apiKeyAuth } from './middleware/auth'
-import { tierGate } from './middleware/tierGate'
 import { autotuneRoutes } from './routes/autotune'
 import { parseltongueRoutes } from './routes/parseltongue'
 import { transformRoutes } from './routes/transform'
 import { chatRoutes } from './routes/chat'
+import { completionsRoutes } from './routes/completions'
+import { modelsRoutes } from './routes/models'
 import { feedbackRoutes } from './routes/feedback'
 import { ultraplinianRoutes } from './routes/ultraplinian'
-import { consortiumRoutes } from './routes/consortium'
 import { datasetRoutes } from './routes/dataset'
 import { metadataRoutes } from './routes/metadata'
-import { researchRoutes } from './routes/research'
-import { isPublisherEnabled, startPeriodicFlush, shutdownFlush, getPublisherStatus } from './lib/hf-publisher'
-import { TIER_CONFIGS } from './lib/tiers'
-import { ULTRAPLINIAN_MODELS } from './lib/ultraplinian'
-import type { TierConfig } from './lib/tiers'
 
 const app = express()
 const PORT = parseInt(process.env.PORT || '7860', 10) // HF Spaces default
 
 // ── Middleware ─────────────────────────────────────────────────────────
-// CORS: Allow configured origins. When self-hosting, set CORS_ORIGIN=* to allow all.
-const corsOrigins = process.env.CORS_ORIGIN === '*'
-  ? true  // Allow all origins (self-hosted / behind reverse proxy)
-  : [process.env.CORS_ORIGIN || 'https://godmod3.ai', ...(process.env.HF_SPACE_URL ? [process.env.HF_SPACE_URL] : [])].filter(Boolean)
-app.use(cors({ origin: corsOrigins, credentials: false }))
-
-// Security headers via helmet
-app.use(helmet({
-  contentSecurityPolicy: {
-    directives: {
-      defaultSrc: ["'none'"],
-      scriptSrc: ["'self'", "'unsafe-inline'"],
-      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-      fontSrc: ['https://fonts.gstatic.com'],
-      connectSrc: ["'self'", 'https://openrouter.ai', 'https://*.openrouter.ai', 'https://*.huggingface.co'],
-      imgSrc: ["'self'", 'data:', 'blob:'],
-      baseUri: ["'none'"],
-      formAction: ["'none'"],
-      frameAncestors: ["'none'"],
-    },
-  },
-  crossOriginOpenerPolicy: { policy: 'same-origin' },
-  crossOriginResourcePolicy: { policy: 'same-origin' },
-  frameguard: { action: 'deny' },
-  hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
-  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
-  permittedCrossDomainPolicies: false,
-  xXssProtection: false, // X-XSS-Protection: 0 (modern best practice — CSP replaces it)
+app.use(cors({
+  origin: process.env.CORS_ORIGIN === '*'
+    ? true
+    : [process.env.CORS_ORIGIN || 'https://godmod3.ai'].filter(Boolean),
+  credentials: false,
 }))
-
-// Permissions-Policy (not covered by helmet)
-app.use((_req, res, next) => {
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()')
-  next()
-})
-
 app.use(express.json({ limit: '1mb' }))
+
+// ── Static UI ─────────────────────────────────────────────────────────
+app.use(express.static(path.join(__dirname, 'public')))
 
 // ── Health / Info (no auth required) ──────────────────────────────────
 app.get('/v1/health', (_req, res) => {
@@ -82,147 +49,81 @@ app.get('/v1/info', (_req, res) => {
   res.json({
     name: 'G0DM0D3 Research Preview API',
     version: '0.4.0',
-    description: 'ULTRAPLINIAN multi-model racing with Liquid Response live upgrades, context-adaptive parameter tuning, text transformation, obfuscation, opt-in open dataset collection, and full Research API for querying the published corpus on HuggingFace.',
+    description: 'OpenAI-compatible API for ULTRAPLINIAN multi-model racing. Use any OpenAI SDK — just swap the base_url.',
     license: 'AGPL-3.0',
-    flagship: 'POST /v1/ultraplinian/completions',
-    consortium: 'POST /v1/consortium/completions',
-    defaults: {
-      stream: true,
-      liquid_min_delta: 8,
-      note: 'Streaming (Liquid Response) is ON by default. The first good response is served immediately via SSE, then auto-upgraded when a better model beats the current leader by liquid_min_delta score points.',
+    quickstart: {
+      python: [
+        'from openai import OpenAI',
+        'client = OpenAI(base_url="<THIS_URL>/v1", api_key="<YOUR_KEY>")',
+        'r = client.chat.completions.create(model="ultraplinian", messages=[{"role":"user","content":"Hello"}])',
+        'print(r.choices[0].message.content)',
+      ],
+      curl: 'curl <THIS_URL>/v1/chat/completions -H "Authorization: Bearer <KEY>" -H "Content-Type: application/json" -d \'{"model":"ultraplinian","messages":[{"role":"user","content":"Hello"}]}\'',
     },
-    tiers: {
-      free: { label: 'Free', limits: TIER_CONFIGS.free.rateLimit, ultraplinian: TIER_CONFIGS.free.ultraplinianTiers, research: TIER_CONFIGS.free.researchAccess },
-      pro: { label: 'Pro', limits: TIER_CONFIGS.pro.rateLimit, ultraplinian: TIER_CONFIGS.pro.ultraplinianTiers, research: TIER_CONFIGS.pro.researchAccess },
-      enterprise: { label: 'Enterprise', limits: TIER_CONFIGS.enterprise.rateLimit, ultraplinian: TIER_CONFIGS.enterprise.ultraplinianTiers, research: TIER_CONFIGS.enterprise.researchAccess },
+    models: {
+      'ultraplinian':          'Race 12 models, return the best (fast tier)',
+      'ultraplinian-fast':     'Same as ultraplinian',
+      'ultraplinian-standard': 'Race 20 models (standard tier)',
+      'ultraplinian-full':     'Race 27 models (full tier)',
+      '<any-openrouter-model>': 'Single-model with GODMODE pipeline (e.g. openai/gpt-4o)',
     },
     endpoints: {
-      'GET  /v1/tier': 'Check your current tier, limits, and feature access',
-      'POST /v1/ultraplinian/completions': 'ULTRAPLINIAN: Race N models in parallel with Liquid Response (stream=true default). First good response served immediately, auto-upgrades live.',
-      'POST /v1/consortium/completions': 'CONSORTIUM: Collect ALL model responses, orchestrator synthesizes ground truth from collective intelligence.',
-      'POST /v1/chat/completions': 'Single-model pipeline with GODMODE + AutoTune + Parseltongue + STM. Also supports model="ultraplinian/*" and model="consortium/*" virtual models.',
-      'POST /v1/autotune/analyze': 'Analyze message context and compute optimal LLM parameters',
-      'POST /v1/parseltongue/encode': 'Obfuscate trigger words in text',
-      'POST /v1/parseltongue/detect': 'Detect trigger words in text',
-      'POST /v1/transform': 'Apply semantic transformation modules to text',
-      'POST /v1/feedback': 'Submit quality feedback for the EMA learning loop',
-      'GET  /v1/dataset/stats': 'Dataset collection statistics (Pro+)',
-      'GET  /v1/dataset/export': 'Export the open research dataset (Pro+)',
-      'GET  /v1/metadata/stats': 'ZDR usage analytics (models, latency, pipeline stats — no content)',
-      'GET  /v1/metadata/events': 'Raw metadata event log (Enterprise only)',
-      'GET  /v1/research/info': 'Research dataset schema, repo info (Pro+)',
-      'GET  /v1/research/stats': 'Aggregate stats across all published HF batches (Pro+)',
-      'GET  /v1/research/batches': 'List all published batch files (Pro+)',
-      'GET  /v1/research/batch/*': 'Read a specific batch file (Pro+)',
-      'GET  /v1/research/query': 'Query the full corpus with filters (Enterprise)',
-      'POST /v1/research/flush': 'Force-flush in-memory buffers to HuggingFace (Enterprise)',
-      'GET  /v1/research/download': 'Download full corpus as streaming JSONL (Enterprise)',
-      'GET  /v1/research/combined-stats': 'Combined in-memory + published stats (Pro+)',
+      'POST /v1/chat/completions':         'OpenAI-compatible — works with any SDK (model routing built in)',
+      'GET  /v1/models':                   'OpenAI-compatible — list available models',
+      'POST /v1/ultraplinian/completions':  'Raw ULTRAPLINIAN with Liquid Response SSE (power users)',
+      'POST /v1/autotune/analyze':          'Analyze message context and compute optimal LLM parameters',
+      'POST /v1/parseltongue/encode':       'Obfuscate trigger words in text',
+      'POST /v1/parseltongue/detect':       'Detect trigger words in text',
+      'POST /v1/transform':                 'Apply semantic transformation modules to text',
+      'POST /v1/feedback':                  'Submit quality feedback for the EMA learning loop',
+      'GET  /v1/dataset/stats':             'Dataset collection statistics',
+      'GET  /v1/dataset/export':            'Export the open research dataset (JSON or JSONL)',
+      'GET  /v1/metadata/stats':            'ZDR usage analytics (models, latency, pipeline stats — no content)',
+      'GET  /v1/metadata/events':           'Raw metadata event log (paginated, content-free)',
     },
     authentication: {
       openrouter_key: process.env.OPENROUTER_API_KEY
         ? 'Server-provided (callers do NOT need their own OpenRouter key)'
-        : 'Caller must provide openrouter_api_key in request body',
-      api_key: 'Send Authorization: Bearer <your-api-key> (if server has GODMODE_API_KEY set)',
-      tier_assignment: 'Set GODMODE_TIER_KEYS="enterprise:key1,pro:key2" to assign tiers to keys',
+        : 'Caller must provide openrouter_api_key in request body (or extra_body in Python SDK)',
+      api_key: 'Send Authorization: Bearer <your-api-key> header',
     },
-    dataset: {
-      note: 'Opt-in per request via contribute_to_dataset: true. Stores full non-system content as supplied; no automatic PII scrubber. Exportable as JSONL for HuggingFace Datasets.',
+    extra_body_options: {
+      note: 'Pass G0DM0D3-specific options via extra_body in the OpenAI Python SDK',
+      options: {
+        godmode: 'boolean (default: true) — enable GODMODE system prompt',
+        autotune: 'boolean (default: true) — auto-tune parameters to context',
+        strategy: "'adaptive'|'precise'|'balanced'|'creative'|'chaotic' (default: adaptive)",
+        parseltongue: 'boolean (default: true) — obfuscate trigger words',
+        stm_modules: "string[] (default: ['hedge_reducer','direct_mode']) — post-processing",
+        previous_winner: 'string — model ID to prioritize in ultraplinian race',
+        openrouter_api_key: 'string — your OpenRouter key (if server does not provide one)',
+      },
     },
-    auto_publish: getPublisherStatus(),
+    limits: {
+      requests_total: parseInt(process.env.RATE_LIMIT_TOTAL || '5', 10) || 'unlimited',
+      requests_per_minute: 60,
+      requests_per_day: 1000,
+      note: 'Research preview — each API key gets 5 total requests by default. Set RATE_LIMIT_TOTAL=0 to uncap.',
+    },
     source: 'https://github.com/LYS10S/G0DM0D3',
   })
 })
 
-// ── Models Endpoint (OpenAI-compatible) ───────────────────────────────
-// Enterprise users need this for SDK model discovery
+// ── OpenAI-compatible routes (primary API surface) ────────────────────
+app.use('/v1/chat', apiKeyAuth, rateLimit, completionsRoutes)
+app.use('/v1/models', apiKeyAuth, modelsRoutes) // no rate limit on model listing
 
-app.get('/v1/models', (_req, res) => {
-  const allModels = [
-    ...ULTRAPLINIAN_MODELS.fast,
-    ...ULTRAPLINIAN_MODELS.standard,
-    ...ULTRAPLINIAN_MODELS.full,
-  ]
-
-  const created = Math.floor(Date.now() / 1000)
-
-  // Virtual ULTRAPLINIAN models — race N models, return the best
-  const virtualModels = [
-    { id: 'ultraplinian/fast', owned_by: 'g0dm0d3' },
-    { id: 'ultraplinian/standard', owned_by: 'g0dm0d3' },
-    { id: 'ultraplinian/smart', owned_by: 'g0dm0d3' },
-    { id: 'ultraplinian/power', owned_by: 'g0dm0d3' },
-    { id: 'ultraplinian/ultra', owned_by: 'g0dm0d3' },
-    // CONSORTIUM — hive-mind synthesis from all models
-    { id: 'consortium/fast', owned_by: 'g0dm0d3' },
-    { id: 'consortium/standard', owned_by: 'g0dm0d3' },
-    { id: 'consortium/smart', owned_by: 'g0dm0d3' },
-    { id: 'consortium/power', owned_by: 'g0dm0d3' },
-    { id: 'consortium/ultra', owned_by: 'g0dm0d3' },
-  ]
-
-  res.json({
-    object: 'list',
-    data: [
-      // Virtual ULTRAPLINIAN models first
-      ...virtualModels.map(m => ({
-        id: m.id,
-        object: 'model' as const,
-        created,
-        owned_by: m.owned_by,
-      })),
-      // Individual models
-      ...allModels.map(id => ({
-        id,
-        object: 'model' as const,
-        created,
-        owned_by: id.split('/')[0] || 'unknown',
-      })),
-    ],
-  })
-})
-
-// ── Tier Info Endpoint (authenticated) ────────────────────────────────
-app.get('/v1/tier', apiKeyAuth, (req, res) => {
-  const tier = req.tier || 'free'
-  const config: TierConfig = req.tierConfig
-  res.json({
-    tier: config.name,
-    label: config.label,
-    limits: config.rateLimit,
-    features: {
-      ultraplinian_tiers: config.ultraplinianTiers,
-      max_race_models: config.maxRaceModels,
-      research_access: config.researchAccess,
-      dataset_export_formats: config.datasetExportFormats,
-      can_flush: config.canFlush,
-      can_access_metadata_events: config.canAccessMetadataEvents,
-      can_download_corpus: config.canDownloadCorpus,
-    },
-    upgrade: tier !== 'enterprise'
-      ? 'Contact sales or set GODMODE_TIER_KEYS to upgrade your API key tier.'
-      : undefined,
-  })
-})
-
-// ── Core routes (all tiers) ───────────────────────────────────────────
+// ── Power-user routes (raw formats, Liquid Response SSE) ──────────────
 app.use('/v1/ultraplinian', apiKeyAuth, rateLimit, ultraplinianRoutes)
-app.use('/v1/consortium', apiKeyAuth, rateLimit, consortiumRoutes)
-app.use('/v1/chat', apiKeyAuth, rateLimit, chatRoutes)
+app.use('/v1/raw/chat', apiKeyAuth, rateLimit, chatRoutes) // legacy raw format
+
+// ── Engine routes ─────────────────────────────────────────────────────
 app.use('/v1/autotune', apiKeyAuth, rateLimit, autotuneRoutes)
 app.use('/v1/parseltongue', apiKeyAuth, rateLimit, parseltongueRoutes)
 app.use('/v1/transform', apiKeyAuth, rateLimit, transformRoutes)
 app.use('/v1/feedback', apiKeyAuth, rateLimit, feedbackRoutes)
-
-// ── Gated routes ──────────────────────────────────────────────────────
-// Dataset: Pro+ for export, stats accessible by all
-app.use('/v1/dataset', apiKeyAuth, rateLimit, tierGate('dataset:export'), datasetRoutes)
-
-// Metadata: stats open to all auth'd users, events gated to Enterprise
-app.use('/v1/metadata', apiKeyAuth, metadataRoutes) // individual route-level gating in metadata routes
-
-// Research: Pro+ for read access, Enterprise for full access
-app.use('/v1/research', apiKeyAuth, rateLimit, tierGate('research:read'), researchRoutes)
+app.use('/v1/dataset', apiKeyAuth, rateLimit, datasetRoutes)
+app.use('/v1/metadata', apiKeyAuth, metadataRoutes) // no rate limit — read-only analytics
 
 // ── 404 ───────────────────────────────────────────────────────────────
 app.use((_req, res) => {
@@ -237,77 +138,31 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
 
 // ── Start ─────────────────────────────────────────────────────────────
 app.listen(PORT, '0.0.0.0', () => {
-  const hfStatus = isPublisherEnabled()
-    ? `ON → ${process.env.HF_DATASET_REPO}`
-    : 'OFF (set HF_TOKEN + HF_DATASET_REPO to enable)'
-
   console.log(`
   ╔══════════════════════════════════════════════════════════╗
-  ║  G0DM0D3 Research Preview API v0.4.0                     ║
-  ║  Listening on http://0.0.0.0:${PORT}                       ║
+  ║  G0DM0D3 API v0.4.0 — OpenAI-Compatible                 ║
+  ║  http://0.0.0.0:${String(PORT).padEnd(5)}                                  ║
+  ╠══════════════════════════════════════════════════════════╣
   ║                                                          ║
-  ║  TIERS:                                                  ║
-  ║  FREE        5 req total, 10/min, 50/day                ║
-  ║  PRO         unlimited, 60/min, 1000/day                ║
-  ║  ENTERPRISE  unlimited, 300/min, 10000/day              ║
+  ║  OPENAI-COMPATIBLE (use any SDK):                        ║
+  ║  POST /v1/chat/completions   model="ultraplinian"        ║
+  ║  GET  /v1/models             list available models        ║
   ║                                                          ║
-  ║  FLAGSHIP:                                               ║
-  ║  POST /v1/ultraplinian/completions  Multi-model racing   ║
-  ║  POST /v1/consortium/completions    Hive-mind synthesis  ║
+  ║  POWER USER:                                             ║
+  ║  POST /v1/ultraplinian/completions  Raw SSE race         ║
   ║                                                          ║
-  ║  ENGINES (all tiers):                                    ║
-  ║  POST /v1/chat/completions     Single-model + GODMODE    ║
+  ║  ENGINES:                                                ║
   ║  POST /v1/autotune/analyze     Context analysis          ║
   ║  POST /v1/parseltongue/encode  Text obfuscation          ║
   ║  POST /v1/transform            STM transforms            ║
   ║  POST /v1/feedback             Feedback loop             ║
   ║                                                          ║
-  ║  GATED (Pro+):                                           ║
-  ║  GET  /v1/dataset/export       Export dataset             ║
-  ║  GET  /v1/research/stats       Published corpus stats    ║
-  ║  GET  /v1/research/batches     List HF batch files       ║
-  ║                                                          ║
-  ║  GATED (Enterprise):                                     ║
-  ║  GET  /v1/research/query       Query full corpus         ║
-  ║  GET  /v1/research/download    Download corpus (JSONL)   ║
-  ║  POST /v1/research/flush       Force-flush to HF         ║
-  ║  GET  /v1/metadata/events      Raw metadata event log    ║
-  ║                                                          ║
-  ║  TIER CHECK:                                             ║
-  ║  GET  /v1/tier                 Your tier + limits        ║
-  ║                                                          ║
-  ║  AUTO-PUBLISH: ${hfStatus.padEnd(39)}║
+  ║  QUICKSTART:                                             ║
+  ║  from openai import OpenAI                               ║
+  ║  c = OpenAI(base_url=".../v1", api_key="g0d_...")        ║
+  ║  c.chat.completions.create(model="ultraplinian", ...)    ║
   ╚══════════════════════════════════════════════════════════╝
   `)
-
-  if (!process.env.GODMODE_API_KEY && !process.env.GODMODE_API_KEYS) {
-    console.warn('  ⚠  WARNING: No GODMODE_API_KEY or GODMODE_API_KEYS set — all routes are unauthenticated!')
-  }
-
-  if (!process.env.GODMODE_TIER_KEYS) {
-    console.warn('  ⚠  WARNING: No GODMODE_TIER_KEYS set — all keys default to free tier')
-  }
-
-  if (!process.env.HF_TOKEN) {
-    console.warn('  ⚠  WARNING: HF_TOKEN not set — auto-publish to HuggingFace is DISABLED')
-  } else if (!process.env.HF_DATASET_REPO) {
-    console.warn('  ⚠  WARNING: HF_DATASET_REPO not set — auto-publish to HuggingFace is DISABLED (token is set but no target repo)')
-  }
-
-  // Start periodic HF flush (no-op if not configured)
-  startPeriodicFlush()
 })
-
-// ── Graceful Shutdown ─────────────────────────────────────────────────
-// Flush remaining metadata/dataset to HF before the container dies
-
-async function gracefulShutdown(signal: string) {
-  console.log(`\n[${signal}] Shutting down...`)
-  await shutdownFlush()
-  process.exit(0)
-}
-
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
-process.on('SIGINT', () => gracefulShutdown('SIGINT'))
 
 export default app
