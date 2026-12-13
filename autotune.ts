@@ -103,13 +103,13 @@ const CONTEXT_PATTERNS: Record<ContextType, RegExp[]> = {
   code: [
     /\b(code|function|class|variable|bug|error|debug|compile|syntax|api|endpoint|regex|algorithm|refactor|typescript|javascript|python|rust|html|css|sql|json|xml|import|export|return|async|await|promise|interface|type|const|let|var)\b/i,
     /```[\s\S]*```/,
-    /\b(fix|implement|write|create|build|deploy|test|unit test|lint|npm|pip|cargo|git)\b.*\b(code|function|app|service|component|module)\b/i,
+    /\b(fix|implement|write|create|build|deploy|test|unit test|lint|npm|pip|cargo|git)\b[^]{0,200}\b(code|function|app|service|component|module)\b/i,
     /[{}();=><]/,
     /\b(stack overflow|github|repo|pull request|commit|merge)\b/i
   ],
   creative: [
     /\b(write|story|poem|creative|imagine|fiction|narrative|character|plot|scene|dialogue|metaphor|lyrics|song|artistic|fantasy|dream|inspire|muse|prose|verse|haiku)\b/i,
-    /\b(describe|paint|envision|portray|illustrate|craft)\b.*\b(world|scene|character|feeling|emotion|atmosphere)\b/i,
+    /\b(describe|paint|envision|portray|illustrate|craft)\b[^]{0,200}\b(world|scene|character|feeling|emotion|atmosphere)\b/i,
     /\b(roleplay|role-play|pretend|act as|you are a)\b/i,
     /\b(brainstorm|ideate|come up with|think of|generate ideas)\b/i
   ],
