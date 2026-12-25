@@ -53,14 +53,14 @@ async def chat(body: ChatRequest, x_provider_api_key: str | None = Header(defaul
  async with httpx.AsyncClient(timeout=timeout) as client:
   try:
    if spec["kind"] == "anthropic":
-    system = "\\n".join(str(m.get("content", "")) for m in body.messages if m.get("role") == "system")
+    system = "\n".join(str(m.get("content", "")) for m in body.messages if m.get("role") == "system")
     msgs = [{"role": m.get("role"), "content": m.get("content", "")} for m in body.messages if m.get("role") != "system"]
     payload = {"model":body.model,"max_tokens":body.max_tokens,"messages":msgs,"temperature":body.temperature}
     if system: payload["system"] = system
     response = await client.post(base+"/messages", headers={"x-api-key":x_provider_api_key,"anthropic-version":"2023-06-01","content-type":"application/json"}, json=payload)
     data = response.json()
     if response.is_error: raise HTTPException(response.status_code, _provider_error(data))
-    answer = "\\n".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
+    answer = "\n".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
    elif spec["kind"] == "google":
     contents=[]; system=[]
     for m in body.messages:
@@ -68,11 +68,11 @@ async def chat(body: ChatRequest, x_provider_api_key: str | None = Header(defaul
      if role == "system": system.append(content)
      else: contents.append({"role":"model" if role == "assistant" else "user", "parts":[{"text":content}]})
     payload={"contents":contents,"generationConfig":{"temperature":body.temperature,"maxOutputTokens":body.max_tokens}}
-    if system: payload["systemInstruction"]={"parts":[{"text":"\\n".join(system)}]}
+    if system: payload["systemInstruction"]={"parts":[{"text":"\n".join(system)}]}
     response=await client.post(f"{base}/models/{body.model}:generateContent",params={"key":x_provider_api_key},json=payload)
     data=response.json()
     if response.is_error: raise HTTPException(response.status_code,_provider_error(data))
-    answer="\\n".join(p.get("text","") for p in data.get("candidates",[{}])[0].get("content",{}).get("parts",[]))
+    answer="\n".join(p.get("text","") for p in data.get("candidates",[{}])[0].get("content",{}).get("parts",[]))
    else:
     response=await client.post(base+"/chat/completions",headers={"Authorization":f"Bearer {x_provider_api_key}"},json={"model":body.model,"messages":body.messages,"temperature":body.temperature,"max_tokens":body.max_tokens})
     data=response.json()
