@@ -9,4 +9,4 @@ services:
     healthCheckPath: /health
     envVars:
       - key: CORS_ORIGINS
-        value: '*'
+        value: https://godmode.vercel.app
