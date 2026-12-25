@@ -13,6 +13,12 @@ def test_provider_catalog_is_available():
     assert response.status_code == 200
     assert {"openai", "google", "anthropic", "deepseek"}.issubset(set(response.json()["providers"]))
 
+def test_server_configured_providers_are_reported(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "server-deepseek-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "server-gemini-key")
+    response = client.get("/v1/providers")
+    assert set(response.json()["server_configured"]) >= {"deepseek", "google"}
+
 def test_chat_requires_provider_key():
     response = client.post("/v1/chat/completions", json={"provider":"openai", "model":"gpt-4o-mini", "messages":[{"role":"user", "content":"hello"}]})
     assert response.status_code == 401
@@ -24,3 +30,12 @@ def test_unknown_provider_is_rejected():
 def test_custom_provider_requires_https_endpoint():
     response = client.post("/v1/chat/completions", headers={"X-Provider-API-Key":"test-key-123"}, json={"provider":"custom", "model":"x", "base_url":"http://localhost:8000/v1", "messages":[{"role":"user", "content":"hello"}]})
     assert response.status_code == 400
+
+def test_custom_provider_rejects_local_host():
+    response = client.post("/v1/chat/completions", headers={"X-Provider-API-Key":"test-key-123"}, json={"provider":"custom", "model":"x", "base_url":"https://127.0.0.1/v1", "messages":[{"role":"user", "content":"hello"}]})
+    assert response.status_code == 400
+
+def test_server_key_is_accepted_without_browser_key(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "server-deepseek-key")
+    response = client.post("/v1/chat/completions", json={"provider":"deepseek", "model":"deepseek-chat", "messages":[{"role":"user", "content":"hello"}]})
+    assert response.status_code != 401
