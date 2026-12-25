@@ -8,8 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Godmode API", version="2.0.0")
-origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "*").split(",") if x.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=origins if origins != ["*"] else ["*"], allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "X-Provider-API-Key"], allow_credentials=False)
+origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",") if x.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "X-Provider-API-Key"], allow_credentials=False)
 
 PROVIDERS: dict[str, dict[str, str]] = {
  "openai": {"base":"https://api.openai.com/v1", "kind":"openai"},
