@@ -1,0 +1,26 @@
+name: Godmode migration checks
+on:
+  push:
+    branches: [migration/javascript-python]
+  pull_request:
+    branches: [main]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check browser JavaScript syntax
+        run: node --check web/app.js
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements-dev.txt
+      - name: Compile Python backend
+        run: python -m compileall -q backend
+      - name: Run backend tests
+        working-directory: backend
+        run: pytest -q
