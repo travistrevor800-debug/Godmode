@@ -11,6 +11,8 @@ app = FastAPI(title="Godmode API", version="2.0.0")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "X-Provider-API-Key"], allow_credentials=False)
 
+PROVIDER_ENV = {"deepseek": "DEEPSEEK_API_KEY", "google": "GEMINI_API_KEY"}
+
 PROVIDERS: dict[str, dict[str, str]] = {
  "openai": {"base":"https://api.openai.com/v1", "kind":"openai"},
  "deepseek": {"base":"https://api.deepseek.com/v1", "kind":"openai"},
@@ -36,7 +38,8 @@ class ChatRequest(BaseModel):
 @app.get("/health")
 def health(): return {"status":"ok", "service":"godmode-api", "version":"2.0.0"}
 @app.get("/v1/providers")
-def providers(): return {"providers": sorted(PROVIDERS.keys())}
+def providers():
+ return {"providers": sorted(PROVIDERS.keys()), "server_configured": [name for name, env_name in PROVIDER_ENV.items() if os.getenv(env_name)]}
 
 @app.post("/v1/chat/completions")
 async def chat(body: ChatRequest, x_provider_api_key: str | None = Header(default=None)):
