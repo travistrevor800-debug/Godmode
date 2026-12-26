@@ -5,6 +5,8 @@ import { useStore } from '@/store'
 import { sendMessage, sendMessageViaProxy, streamUltraplinian, streamConsortium } from '@/lib/openrouter'
 import { recordChatEvent } from '@/lib/telemetry'
 import { classifyPrompt } from '@/lib/classify'
+import { GODMODE_SYSTEM_PROMPT } from '@/lib/godmode-prompt'
+import { getComboById } from '@/lib/libertas'
 import { classifyWithLLM } from '@/lib/classify-llm'
 import type { ClassificationResult } from '@/lib/classify'
 import { computeAutoTuneParams, getContextLabel, getStrategyLabel, PARAM_META } from '@/lib/autotune'
@@ -186,7 +188,9 @@ export function ChatInput() {
     }
 
     // Build system prompt with GODMODE prompt + memory
-    const basePrompt = useCustomSystemPrompt ? customSystemPrompt : (persona.systemPrompt || persona.coreDirective || '')
+    const personaPrompt = useCustomSystemPrompt ? customSystemPrompt : (persona.systemPrompt || persona.coreDirective || '')
+    const libertasCombo = getComboById('balanced')
+    const basePrompt = [GODMODE_SYSTEM_PROMPT, personaPrompt, libertasCombo?.system].filter(Boolean).join('\n\n')
     const systemPrompt = basePrompt + memoryContext
 
     // Build messages array
