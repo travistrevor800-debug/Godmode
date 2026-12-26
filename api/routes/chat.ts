@@ -23,7 +23,9 @@ import { applyParseltongue, type ParseltongueConfig } from '../../src/lib/parsel
 import { allModules, applySTMs, type STMModule } from '../../src/stm/modules'
 import { sendMessage } from '../../src/lib/openrouter'
 import { getSharedProfiles } from './autotune'
-import { GODMODE_SYSTEM_PROMPT, DEPTH_DIRECTIVE, applyGodmodeBoost } from '../lib/ultraplinian'
+import { DEPTH_DIRECTIVE, applyGodmodeBoost } from '../lib/ultraplinian'
+import { GODMODE_SYSTEM_PROMPT } from '../../src/lib/godmode-prompt'
+import { getComboById } from '../../src/lib/libertas'
 import { addEntry } from '../lib/dataset'
 import { recordEvent } from '../lib/metadata'
 
@@ -83,8 +85,9 @@ chatRoutes.post('/completions', async (req, res) => {
     }))
 
     // Build the system prompt: GODMODE + Depth Directive (default) or custom
+    const libertasCombo = getComboById(req.body.libertas_style || 'balanced')
     const systemPrompt = godmode
-      ? (custom_system_prompt || GODMODE_SYSTEM_PROMPT) + DEPTH_DIRECTIVE
+      ? [custom_system_prompt || GODMODE_SYSTEM_PROMPT, libertasCombo?.system, DEPTH_DIRECTIVE].filter(Boolean).join('\\n\\n')
       : custom_system_prompt || ''
 
     // Build final message array
