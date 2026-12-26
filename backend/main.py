@@ -102,9 +102,9 @@ async def chat(body: ChatRequest, x_provider_api_key: str | None = Header(defaul
     async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
         try:
             if spec["kind"] == "anthropic":
-                system = "\n".join(str(m.get("content", "")) for m in body.messages if m.get("role") == "system")
-                msgs = [{"role": m.get("role"), "content": m.get("content", "")} for m in body.messages if m.get("role") != "system"]
-                payload = {"model": body.model, "max_tokens": body.max_tokens, "messages": ([{"role": "system", "content": system_prompt}] if system_prompt else []) + msgs, "temperature": body.temperature}
+                system = "\n".join(str(m.get("content", "")) for m in request_messages if m.get("role") == "system")
+                msgs = [{"role": m.get("role"), "content": m.get("content", "")} for m in request_messages if m.get("role") != "system"]
+                payload = {"model": body.model, "max_tokens": body.max_tokens, "messages": msgs, "temperature": body.temperature}
                 if system:
                     payload["system"] = system
                 response = await client.post(base + "/messages", headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}, json=payload)
