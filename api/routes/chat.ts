@@ -87,7 +87,7 @@ chatRoutes.post('/completions', async (req, res) => {
     // Build the system prompt: GODMODE + Depth Directive (default) or custom
     const libertasCombo = getComboById(req.body.libertas_style || 'balanced')
     const systemPrompt = godmode
-      ? [custom_system_prompt || GODMODE_SYSTEM_PROMPT, libertasCombo?.system, DEPTH_DIRECTIVE].filter(Boolean).join('\\n\\n')
+      ? [custom_system_prompt || GODMODE_SYSTEM_PROMPT, libertasCombo?.system, DEPTH_DIRECTIVE].filter(Boolean).join('\n\n')
       : custom_system_prompt || ''
 
     // Build final message array
