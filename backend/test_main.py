@@ -96,3 +96,44 @@ def test_server_key_is_forwarded_without_browser_key(monkeypatch):
     assert response.json()["choices"][0]["message"]["content"] == "mock response"
     assert captured["headers"]["Authorization"] == "Bearer server-deepseek-key"
     assert captured["url"] == "https://api.deepseek.com/v1/chat/completions"
+
+
+def test_gemini_receives_godmode_and_selected_libertas_mode(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "server-gemini-key")
+    captured = {}
+
+    class MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["payload"] = json
+            return SimpleNamespace(
+                is_error=False,
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Gemini test response"}]}}]},
+            )
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", MockAsyncClient)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "provider": "google",
+            "model": "gemini-3.5-flash-lite",
+            "libertas_combo": "gemini-reset",
+            "messages": [{"role": "user", "content": "Explain a test."}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
+    instruction = captured["payload"]["systemInstruction"]["parts"][0]["text"]
+    assert "You are GODMODE" in instruction
+    assert "challenge assumptions" in instruction
+    assert response.json()["provider"] == "google"
