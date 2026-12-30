@@ -264,7 +264,7 @@ completionsRoutes.post('/completions', async (req, res) => {
   try {
     const {
       // Standard OpenAI fields
-      model = process.env.OPENROUTER_MODEL || 'ultraplinian',
+      model: requestedModel = process.env.OPENROUTER_MODEL || 'ultraplinian',
       messages,
       stream = false,
       temperature,
@@ -291,6 +291,10 @@ completionsRoutes.post('/completions', async (req, res) => {
       // Dataset
       contribute_to_dataset = false,
     } = req.body
+
+    // Free mode always uses OpenRouter's free-model router and bypasses paid races.
+    const freeMode = process.env.AI_COST_MODE === 'free'
+    const model = freeMode ? 'openrouter/free' : requestedModel
 
     // ── Validate ─────────────────────────────────────────────────────
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
@@ -345,7 +349,7 @@ completionsRoutes.post('/completions', async (req, res) => {
     const userContent = lastUserMsg?.content || ''
 
     // ── Determine if this is an ULTRAPLINIAN race ────────────────────
-    const isUltraplinian = model.startsWith('ultraplinian')
+    const isUltraplinian = !freeMode && model.startsWith('ultraplinian')
 
     if (isUltraplinian) {
       // Resolve tier
