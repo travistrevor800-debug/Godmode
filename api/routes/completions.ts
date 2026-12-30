@@ -264,7 +264,7 @@ completionsRoutes.post('/completions', async (req, res) => {
   try {
     const {
       // Standard OpenAI fields
-      model = 'ultraplinian',
+      model = process.env.OPENROUTER_MODEL || 'ultraplinian',
       messages,
       stream = false,
       temperature,
