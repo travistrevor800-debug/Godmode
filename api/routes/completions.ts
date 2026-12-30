@@ -306,7 +306,7 @@ completionsRoutes.post('/completions', async (req, res) => {
     }
 
     // Resolve OpenRouter key
-    const apiKey = caller_key || process.env.OPENROUTER_API_KEY || ''
+    const apiKey = process.env.OPENROUTER_API_KEY || caller_key || ''
     if (!apiKey) {
       res.status(400).json({
         error: {
